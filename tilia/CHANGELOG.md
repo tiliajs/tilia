@@ -1,0 +1,91 @@
+# Changelog
+
+tilia and @tilia/react.
+
+- 2026-11-16 **6.0.3**
+  - Fix a leaf that rendered again after mount in strict mode, and lost a letter typed in a controlled input: `_ready` keeps a pruned derived value when no dependency changed.
+- 2026-11-14 **6.0.2**
+  - Fix a derived value that stopped notifying after a redraw: `_ready` rebuilds a pruned derived value and notifies only if the value changed.
+- 2026-10-05 **6.0.1**
+  - Fix a read saved to target: write only if the value differs, in case the target is a proxy.
+- 2026-09-26 **6.0.0**
+  - Change `watch` and `observe`: they return a function that stops them. **Breaking**
+  - Remove `changing`. Use `@tilia/query` for data sync. **Breaking**
+  - Add `_canopy` for library developers to inspect which keys have observers.
+  - Fix observer cleanup through computed, source and store dependencies.
+  - Add `llms.txt` to the @tilia/react package.
+- 2026-04-18 **5.2.0**
+  - Change the `changing` API to support sourced data.
+  - Change the name of change tracking to `changing`, with a simpler API: `{ changes, mute }`, where `changes` returns `{ upsert, remove }`.
+- 2026-04-15 **5.1.0**
+  - Add change tracking for dictionary keys.
+- 2026-04-05 **5.0.1**
+  - Add the AI coding assistant docs to the package on build.
+- 2026-04-05 **5.0.0**
+  - Change to ReScript v12. **Breaking**
+  - Fix tests.
+- 2025-12-18 **4.0.0**
+  - Change the @tilia/react dependency to track the MAJOR.MINOR version of tilia. **Breaking**
+  - Add apps to test different project setups.
+  - Change the error report for "Orphan Computation Error". See https://tiliajs.dev/errors.
+  - Remove the explicit `exports` from package.json to support any suffix in a ReScript setup.
+  - Add the previous value to `source` as its first parameter. **Breaking**
+  - Change the parameter order of `source`: it starts with the initial value. **Breaking**
+  - Change the place of `source` and `store`: they are in the context, and the source callback allows computed (to be used with derived). **Breaking**
+- 2025-09-09 **3.0.0**
+  - Change the name of `unwrap` to `lift`. **Breaking**
+  - Change the syntax of `signal` to expose its setter. **Breaking**
+  - Change the handling of exceptions in computed: tilia catches the exception, logs it to `console.error` and re-throws it at the end of the next flush.
+  - Add `leaf` to @tilia/react: a higher order component to close the observing phase at the exact end of the render.
+  - Change `useComputed` in @tilia/react to return the value directly. **Breaking**
+- 2025-08-08 **2.2.0**
+  - Add `unwrap` to ease inserting a signal into a tilia object.
+- 2025-08-08 **2.1.1**
+  - Fix `source` type: ignore the return value for easier async support.
+- 2025-08-03 **2.1.0**
+  - Add `derived` to compute a signal from other tilia values.
+  - Add `watch` to separate the capture phase and the effect phase of observe.
+- 2025-07-24 **2.0.1**
+  - Fix the package.json configuration in the @tilia/react publish script.
+- 2025-07-21 **2.0.0**
+  - Add tests and examples with Gherkin for the todo app.
+  - Change the package of the core to npm "tilia". **Breaking**
+  - Change the `make` signature to build a tilia context (it provides the full API running in a separate context). **Breaking**
+  - Add **forest mode** to observe across separated objects.
+  - Add `computed` to compute values in branches (in the `tilia` context).
+  - Change the place of `observe`: it is in the `tilia` context. **Breaking**
+  - Change `observe`: it _is called_ for its own mutations (this allows state machines). **Breaking**
+  - Remove the re-exports in @tilia/react. **Breaking**
+  - Remove `compute` (replaced by `computed`). **Breaking**
+  - Remove `track`: it cannot scale to multiple instances and computed. **Breaking**
+  - Change the name of the internal `_connect` to `_observe`. **Breaking**
+  - Change the API to ensure strong typing and avoid runtime errors.
+  - Add `source`, `readonly` and `signal` for FRP style programming.
+  - Add `carve` to support derivation (build domain features from objects).
+  - Change the flush strategy to trigger immediately, but not in an observing function.
+- 2025-05-05 **1.6.0**
+  - Add the `compute` method to cache values on read.
+- 2025-01-17 **1.4.0**
+  - Add the `track` method to observe branches.
+  - Add a `flush` strategy for tracking notification.
+- 2025-01-02 **1.3.2**
+  - Fix the extension in built artifacts.
+- 2024-12-31 **1.3.0**
+  - Add access to the internals with `_meta`.
+  - Fix memory leaks when `_ready` and clear are never called: the tracking is rewritten.
+- 2024-12-27 **1.2.4**
+  - Add support for ready after clear.
+- 2024-12-24 **1.2.3**
+  - Fix notify and clear before ready: the tracking is rewritten.
+- 2024-12-18 **1.2.2**
+  - Fix readonly tracking: it does not proxy.
+- 2024-12-18 **1.2.1**
+  - Fix the tracking of prototype methods: they are not tracked.
+- 2024-12-18 **1.2.0**
+  - Change ownKeys watching: notify on key deletion.
+- 2024-12-18 **1.1.1**
+  - Fix a build issue: rescript was still required.
+- 2024-12-17 **1.1.0**
+  - Add support to share tracking between branches.
+- 2024-12-13 **1.0.0**
+  - Add the alpha release.
