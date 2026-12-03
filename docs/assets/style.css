@@ -443,6 +443,25 @@ section + section {
   border-color: var(--accent-deep);
 }
 
+/* the latest release, under the hero buttons */
+.release {
+  margin-top: 16px;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.release strong {
+  font-weight: 500;
+  color: var(--ink);
+}
+.release .sep {
+  margin: 0 0.6em;
+  color: var(--faint);
+}
+.release a {
+  color: var(--accent-ink);
+}
+
 /* dictionary entry */
 .defcard {
   margin-top: 34px;

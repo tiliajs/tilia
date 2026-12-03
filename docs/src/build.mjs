@@ -13,12 +13,20 @@ function same(text) {
   return String(left === right);
 }
 
+/** A CHANGELOG.md -> its newest release: "<strong>6.0.4</strong> <time>2026-12-03</time>". */
+export function release(text) {
+  const entry = text.match(/^- (\d{4}-\d{2}-\d{2}) \*\*([^*]+)\*\*/m);
+  if (!entry) throw new Error("release: the changelog has no released entry");
+  const [, date, version] = entry;
+  return `<strong>${version}</strong> <time datetime="${date}">${date}</time>`;
+}
+
 export async function build() {
   await rm(output, { recursive: true, force: true });
   await run({
     fs: nodeFs(fileURLToPath(root).replace(/\/$/, "")),
     glob: "content/**/config.yaml",
-    transform: { apiMd, guideMd, rescript, same, typescript },
+    transform: { apiMd, guideMd, release, rescript, same, typescript },
   });
   await renderRedirects(fileURLToPath(output));
 }

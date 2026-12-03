@@ -41,6 +41,10 @@ var:
     </html>
   homeMain:
     file: home/index.html
+  latestRelease:
+    file: ../../../query/CHANGELOG.md
+    transform: release
+  changelogUrl: https://github.com/tiliajs/tilia/blob/main/query/CHANGELOG.md
   constructorsIndex:
     dir: api/constructors
     each: '        <a href="#{{slug}}">{{label}}</a>'

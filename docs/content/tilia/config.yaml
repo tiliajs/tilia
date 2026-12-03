@@ -184,6 +184,10 @@ var:
     </html>
   homeMain:
     file: home/index.html
+  latestRelease:
+    file: ../../../tilia/CHANGELOG.md
+    transform: release
+  changelogUrl: https://github.com/tiliajs/tilia/blob/main/tilia/CHANGELOG.md
   objectsIndex:
     dir: api/objects
     each: '        <a href="#{{slug}}">{{label}}</a>'

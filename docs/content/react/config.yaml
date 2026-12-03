@@ -44,6 +44,10 @@ var:
     </html>
   homeMain:
     file: home/index.html
+  latestRelease:
+    file: ../../../tilia/CHANGELOG.md
+    transform: release
+  changelogUrl: https://github.com/tiliajs/tilia/blob/main/tilia/CHANGELOG.md
   reactIndex:
     dir: api
     each: '        <a href="#{{slug}}">{{label}}</a>'
