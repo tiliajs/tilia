@@ -845,25 +845,43 @@ let makeObserve = (root: root) =>
 let makeWatch = (root, observe_) =>
   (callback: unit => 'a, effect: 'a => unit) => {
     let clear = ref(() => ())
+    // Like observe, a throw logs the error, stops the watch and resets
+    // root.observer. The flush re-throws the error.
+    let guard = (o, run) =>
+      try run() catch {
+      | _e => {
+          setError(root, %raw(`_e`))
+          _clear(o)
+        }
+      }
     let rec notify = () => {
       let o = observe_(notify)
       clear := (() => _clear(o))
-      let v = callback()
-      _done(o)
-      if root.lock {
-        effect(v)
-      } else {
-        root.lock = true
-        effect(v)
-        root.lock = false
-      }
-      _ready(o, false)
+      guard(o, () => {
+        let v = callback()
+        _done(o)
+        if root.lock {
+          effect(v)
+        } else {
+          root.lock = true
+          try effect(v) catch {
+          | _e => {
+              root.lock = false
+              reraise(%raw(`_e`))
+            }
+          }
+          root.lock = false
+        }
+        _ready(o, false)
+      })
     }
     // First registration: effect not called
     let o = observe_(notify)
     clear := (() => _clear(o))
-    ignore(callback())
-    _ready(o, false)
+    guard(o, () => {
+      ignore(callback())
+      _ready(o, false)
+    })
     () => clear.contents()
   }
 
@@ -873,7 +891,12 @@ let makeBatch = (root: root) =>
       callback()
     } else {
       root.lock = true
-      callback()
+      try callback() catch {
+      | _e => {
+          root.lock = false
+          reraise(%raw(`_e`))
+        }
+      }
       root.lock = false
       flush(root)
     }

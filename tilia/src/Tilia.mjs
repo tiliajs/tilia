@@ -672,24 +672,41 @@ function makeWatch(root, observe_) {
     let clear = {
       contents: () => {}
     };
+    let guard = (o, run) => {
+      try {
+        return run();
+      } catch (_e) {
+        setError(root, _e);
+        return _clear(o);
+      }
+    };
     let notify = () => {
       let o = observe_(notify);
       clear.contents = () => _clear(o);
-      let v = callback();
-      o.root.observer = undefined;
-      if (root.lock) {
-        effect(v);
-      } else {
-        root.lock = true;
-        effect(v);
-        root.lock = false;
-      }
-      _ready(o, false);
+      guard(o, () => {
+        let v = callback();
+        o.root.observer = undefined;
+        if (root.lock) {
+          effect(v);
+        } else {
+          root.lock = true;
+          try {
+            effect(v);
+          } catch (_e) {
+            root.lock = false;
+            reraise(_e);
+          }
+          root.lock = false;
+        }
+        _ready(o, false);
+      });
     };
     let o = observe_(notify);
     clear.contents = () => _clear(o);
-    callback();
-    _ready(o, false);
+    guard(o, () => {
+      callback();
+      _ready(o, false);
+    });
     return () => clear.contents();
   };
 }
@@ -698,12 +715,16 @@ function makeBatch(root) {
   return callback => {
     if (root.lock) {
       return callback();
-    } else {
-      root.lock = true;
-      callback();
-      root.lock = false;
-      return flush(root);
     }
+    root.lock = true;
+    try {
+      callback();
+    } catch (_e) {
+      root.lock = false;
+      reraise(_e);
+    }
+    root.lock = false;
+    flush(root);
   };
 }
 

@@ -1769,6 +1769,60 @@ describe("Tilia", () => {
     }
   })
 
+  // After a throw, a later change must still notify.
+  let survives = (breaks: (tilia, address) => unit) => {
+    ErrorLog.silent()
+    let r = make()
+    let s = r.tilia({city: "Lugano", zip: 0})
+    let m = {count: 0}
+    let zip = ref(0)
+    r.observe(
+      () => {
+        zip := s.zip
+        m.count = m.count + 1
+      },
+    )->ignore
+    try breaks(r, s) catch {
+    | _ => ()
+    }
+    ErrorLog.restore()
+    let count = m.count
+    s.zip = 1
+    expect(m.count).toBe(count + 1)
+  }
+
+  it("Should notify after a watch effect throws", () => {
+    survives((r, s) => {
+      r.watch(() => s.city, _ => throw("boom"))->ignore
+      s.city = "Bern"
+    })
+  })
+
+  it("Should notify after a batch callback throws", () => {
+    survives((r, s) =>
+      r.batch(
+        () => {
+          s.city = "Bern"
+          throw("boom")
+        },
+      )
+    )
+  })
+
+  it("Should notify after a watch capture throws", () => {
+    survives((r, s) => {
+      r.watch(
+        () =>
+          switch s.city {
+          | "Bern" => throw("boom")
+          | city => city
+          },
+        _ => (),
+      )->ignore
+      s.city = "Bern"
+    })
+  })
+
   it("Should load source", () => {
     let loader = (url, previous, set) => {
       switch url.value {

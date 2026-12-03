@@ -2,6 +2,8 @@
 
 tilia and @tilia/react.
 
+- 2026-12-03 **6.0.4**
+  - Fix a root that stopped all notifications after a throw in a `watch` or a `batch`: the lock and the active observer are reset, and the error is re-thrown after the flush.
 - 2026-11-16 **6.0.3**
   - Fix a leaf that rendered again after mount in strict mode, and lost a letter typed in a controlled input: `_ready` keeps a pruned derived value when no dependency changed.
 - 2026-11-14 **6.0.2**
