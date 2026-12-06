@@ -42,6 +42,9 @@ type userEventModule
 // Render and type outside act, as a browser does.
 type root
 @module("react-dom/client") external createRoot: element => root = "createRoot"
+type rootOptions = {onUncaughtError: (exn, unit) => unit}
+@module("react-dom/client")
+external createRootWithOptions: (element, rootOptions) => root = "createRoot"
 @send external renderRoot: (root, React.element) => unit = "render"
 @send external unmount: root => unit = "unmount"
 @send external querySelector: (element, string) => element = "querySelector"

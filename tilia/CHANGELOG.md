@@ -2,12 +2,14 @@
 
 tilia and @tilia/react.
 
+- 2026-12-06 **6.0.5**
+  - Fix notifications blocked after a throw in a `leaf` or `useTilia` render.
 - 2026-12-03 **6.0.4**
-  - Fix a root that stopped all notifications after a throw in a `watch` or a `batch`: the lock and the active observer are reset, and the error is re-thrown after the flush.
+  - Fix notifications blocked after a throw in `watch` or `batch`.
 - 2026-11-16 **6.0.3**
-  - Fix a leaf that rendered again after mount in strict mode, and lost a letter typed in a controlled input: `_ready` keeps a pruned derived value when no dependency changed.
+  - Fix a letter lost in a `leaf` input in strict mode.
 - 2026-11-14 **6.0.2**
-  - Fix a derived value that stopped notifying after a redraw: `_ready` rebuilds a pruned derived value and notifies only if the value changed.
+  - Fix a derived value that stopped notifying after a redraw.
 - 2026-10-05 **6.0.1**
   - Fix a read saved to target: write only if the value differs, in case the target is a proxy.
 - 2026-09-26 **6.0.0**

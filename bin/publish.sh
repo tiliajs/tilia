@@ -34,6 +34,7 @@ DATE=$(date +'%Y%m%dT%H%M%S')
 
 # Install dependencies
 pnpm i
+pnpm test
 # Rebuild for all projects
 pnpm build
 

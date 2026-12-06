@@ -312,6 +312,23 @@ let flush = root => {
   }
 }
 
+// Runs fn with the lock: writes in fn wait for its end to flush. A throw
+// releases the lock.
+let hold = (root, fn) =>
+  if root.lock {
+    fn()
+  } else {
+    root.lock = true
+    let v = try fn() catch {
+    | _e => {
+        root.lock = false
+        reraise(%raw(`_e`))
+      }
+    }
+    root.lock = false
+    v
+  }
+
 let unwatch = (observer: observer, prune: bool) => {
   let root = observer.root
   Array.forEach(observer.observing, watchers => {
@@ -419,13 +436,10 @@ let notify = (root, observed, key) => {
         Set.add(expired, observer)
       })
 
-      switch root.observer {
-      | Value(_) => ()
-      // No observers, we can flush
-      | _ =>
-        if !root.lock {
-          flush(root)
-        }
+      // Only the lock holds the flush. An observer only collects reads, so
+      // a render that stops before its end cannot block notifications.
+      if !root.lock {
+        flush(root)
       }
     }
   | _ => ()
@@ -606,7 +620,7 @@ and compile = (node: node<'c>, isArray: bool, target: 'a, key: string, callback:
     let previous = node.root.observer
     node.root.observer = Value(o)
     let v = try {
-      callback()
+      hold(node.root, callback)
     } catch {
     | _e => {
         _clear(o)
@@ -826,10 +840,12 @@ let makeObserve = (root: root) =>
   (callback: unit => unit) => {
     let clear = ref(() => ())
     let rec notify = () => {
+      // A flush can run this inside a render: the render keeps its observer.
+      let previous = root.observer
       let o = _observe(root, notify)
       clear := (() => _clear(o))
       try {
-        callback()
+        hold(root, callback)
         _ready(o, true)
       } catch {
       | _e => {
@@ -837,6 +853,7 @@ let makeObserve = (root: root) =>
           _clear(o)
         }
       }
+      root.observer = previous
     }
     notify()
     () => clear.contents()
@@ -855,33 +872,27 @@ let makeWatch = (root, observe_) =>
         }
       }
     let rec notify = () => {
+      // A flush can run this inside a render: the render keeps its observer.
+      let previous = root.observer
       let o = observe_(notify)
       clear := (() => _clear(o))
       guard(o, () => {
-        let v = callback()
+        let v = hold(root, callback)
         _done(o)
-        if root.lock {
-          effect(v)
-        } else {
-          root.lock = true
-          try effect(v) catch {
-          | _e => {
-              root.lock = false
-              reraise(%raw(`_e`))
-            }
-          }
-          root.lock = false
-        }
+        hold(root, () => effect(v))
         _ready(o, false)
       })
+      root.observer = previous
     }
     // First registration: effect not called
+    let previous = root.observer
     let o = observe_(notify)
     clear := (() => _clear(o))
     guard(o, () => {
-      ignore(callback())
+      ignore(hold(root, callback))
       _ready(o, false)
     })
+    root.observer = previous
     () => clear.contents()
   }
 
@@ -890,14 +901,7 @@ let makeBatch = (root: root) =>
     if root.lock {
       callback()
     } else {
-      root.lock = true
-      try callback() catch {
-      | _e => {
-          root.lock = false
-          reraise(%raw(`_e`))
-        }
-      }
-      root.lock = false
+      hold(root, callback)
       flush(root)
     }
   }

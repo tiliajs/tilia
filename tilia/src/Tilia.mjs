@@ -125,6 +125,22 @@ function flush(root) {
   reraise(e);
 }
 
+function hold(root, fn) {
+  if (root.lock) {
+    return fn();
+  }
+  root.lock = true;
+  let v;
+  try {
+    v = fn();
+  } catch (_e) {
+    root.lock = false;
+    v = reraise(_e);
+  }
+  root.lock = false;
+  return v;
+}
+
 function unwatch(observer, prune) {
   let root = observer.root;
   observer.observing.forEach(watchers => {
@@ -212,11 +228,6 @@ function notify(root, observed, key) {
     unwatch(observer, false);
     expired.add(observer);
   });
-  let match = root.observer;
-  if (match !== null && match !== undefined) {
-    return;
-  }
-  match === null;
   if (!root.lock) {
     return flush(root);
   }
@@ -385,7 +396,7 @@ function compile(node, isArray, target, key, callback) {
     node.root.observer = o;
     let v;
     try {
-      v = callback();
+      v = hold(node.root, callback);
     } catch (_e) {
       _clear(o);
       node.root.observer = previous;
@@ -645,6 +656,7 @@ function makeObserve(root) {
       contents: () => {}
     };
     let notify = () => {
+      let previous = root.observer;
       let observer_observing = [];
       let observer = {
         root: root,
@@ -655,12 +667,13 @@ function makeObserve(root) {
       let o = observer;
       clear.contents = () => _clear(o);
       try {
-        callback();
-        return _ready(o, true);
+        hold(root, callback);
+        _ready(o, true);
       } catch (_e) {
         setError(root, _e);
-        return _clear(o);
+        _clear(o);
       }
+      root.observer = previous;
     };
     notify();
     return () => clear.contents();
@@ -681,32 +694,25 @@ function makeWatch(root, observe_) {
       }
     };
     let notify = () => {
+      let previous = root.observer;
       let o = observe_(notify);
       clear.contents = () => _clear(o);
       guard(o, () => {
-        let v = callback();
+        let v = hold(root, callback);
         o.root.observer = undefined;
-        if (root.lock) {
-          effect(v);
-        } else {
-          root.lock = true;
-          try {
-            effect(v);
-          } catch (_e) {
-            root.lock = false;
-            reraise(_e);
-          }
-          root.lock = false;
-        }
+        hold(root, () => effect(v));
         _ready(o, false);
       });
+      root.observer = previous;
     };
+    let previous = root.observer;
     let o = observe_(notify);
     clear.contents = () => _clear(o);
     guard(o, () => {
-      callback();
+      hold(root, callback);
       _ready(o, false);
     });
+    root.observer = previous;
     return () => clear.contents();
   };
 }
@@ -715,16 +721,10 @@ function makeBatch(root) {
   return callback => {
     if (root.lock) {
       return callback();
+    } else {
+      hold(root, callback);
+      return flush(root);
     }
-    root.lock = true;
-    try {
-      callback();
-    } catch (_e) {
-      root.lock = false;
-      reraise(_e);
-    }
-    root.lock = false;
-    flush(root);
   };
 }
 

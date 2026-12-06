@@ -1823,6 +1823,32 @@ describe("Tilia", () => {
     })
   })
 
+  it("Should notify after a render stops before its end", () => {
+    survives((r, s) => {
+      // A render starts, reads and throws: no _done, no _ready.
+      r._observe(() => ())->ignore
+      let city = ref("")
+      city := s.city
+    })
+  })
+
+  it("Should track the reads after a write in a render", () => {
+    let r = make()
+    let s = r.tilia({city: "Lugano", zip: 0})
+    let cities = []
+    r.observe(() => cities->Array.push(s.city))->ignore
+    let m = {count: 0}
+    let o = r._observe(() => m.count = m.count + 1)
+    s.city = "Bern"
+    let zip = ref(-1)
+    zip := s.zip
+    _done(o)
+    _ready(o, true)
+    s.zip = 1
+    expect(cities).toEqual(["Lugano", "Bern"])
+    expect(m.count).toBe(1)
+  })
+
   it("Should load source", () => {
     let loader = (url, previous, set) => {
       switch url.value {

@@ -79,3 +79,35 @@ given("I render the finder in strict mode", ({step}) => {
     Test.expect(shown->Array.join(", "))->toBe(expected)
   })
 })
+
+given1("I render a {string} that throws", ({step}, name) => {
+  let host = createElement("div")
+  appendChild(host)
+  setActEnvironment(false)
+  let tree: state = tilia({
+    flowers: "Are nice",
+    clouds: {morning: "can be pink", evening: "can be dark"},
+  })
+  let seen = []
+  let stop = observe(() => seen->Array.push(tree.flowers))
+  let root = createRootWithOptions(host, {onUncaughtError: (_, _) => ()})
+  root->renderRoot(
+    switch name {
+    | "leaf" => <BrokenLeaf tree />
+    | "useTilia component" => <BrokenHook tree />
+    | _ => failwith("Unknown component: " ++ name)
+    },
+  )
+
+  step("I change the flowers to {string}", async flowers => {
+    await wait(20)
+    tree.flowers = flowers
+  })
+
+  step("an observer should see the flowers {string}", async expected => {
+    stop()
+    root->unmount
+    setActEnvironment(true)
+    Test.expect(seen->Array.join(", "))->toBe("Are nice, " ++ expected)
+  })
+})

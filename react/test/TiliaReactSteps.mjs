@@ -6,6 +6,8 @@ import * as React from "react";
 import * as Clouds from "./Clouds.mjs";
 import * as Finder from "./Finder.mjs";
 import * as CloudLeaf from "./CloudLeaf.mjs";
+import * as BrokenHook from "./BrokenHook.mjs";
+import * as BrokenLeaf from "./BrokenLeaf.mjs";
 import * as Pervasives from "@rescript/runtime/lib/es6/Pervasives.js";
 import * as Vitest from "@epure/vitest";
 import * as Client from "react-dom/client";
@@ -90,6 +92,53 @@ Vitest.Given("I render the finder in strict mode", param => {
     root.unmount();
     Test.setActEnvironment(true);
     expect(shown.join(", ")).toBe(expected);
+  });
+});
+
+Vitest.Given("I render a {string} that throws", (param, name) => {
+  let step = param.step;
+  let host = document.createElement("div");
+  document.body.appendChild(host);
+  Test.setActEnvironment(false);
+  let tree = Tilia.tilia({
+    flowers: "Are nice",
+    clouds: {
+      morning: "can be pink",
+      evening: "can be dark"
+    }
+  });
+  let seen = [];
+  let stop = Tilia.observe(() => {
+    seen.push(tree.flowers);
+  });
+  let root = Client.createRoot(host, {
+    onUncaughtError: (param, param$1) => {}
+  });
+  let tmp;
+  switch (name) {
+    case "leaf" :
+      tmp = JsxRuntime.jsx(BrokenLeaf.make, {
+        tree: tree
+      });
+      break;
+    case "useTilia component" :
+      tmp = JsxRuntime.jsx(BrokenHook.make, {
+        tree: tree
+      });
+      break;
+    default:
+      tmp = Pervasives.failwith("Unknown component: " + name);
+  }
+  root.render(tmp);
+  step("I change the flowers to {string}", async flowers => {
+    await Test.wait(20);
+    tree.flowers = flowers;
+  });
+  step("an observer should see the flowers {string}", async expected => {
+    stop();
+    root.unmount();
+    Test.setActEnvironment(true);
+    expect(seen.join(", ")).toBe("Are nice, " + expected);
   });
 });
 
