@@ -109,7 +109,8 @@ ordered op. Persisted ops replay at boot and reconnect.
 - remove `"removed"` confirms
 - `{outcome:"conflict", value}` rebases through `merge`; successful merge
   stays pending for the next tick, declined merge records conflict
-- `{outcome:"rejected", message}` rejects only that op and continues
+- `{outcome:"rejected", message, kind?}` rejects only that op and continues;
+  kind "refused" (default: rules say no) | "invalid" (client fault)
 - `"transient"` stops; current and later ops stay pending
 
 `merge(change, remote)` mutates the local object in place and returns boolean.
@@ -117,11 +118,14 @@ Change tags: clean `{value}`, created `{edited}`, updated `{base,edited}`,
 removed `{base}`.
 
 Rejection tags: createConflict, createFailed, updateConflict, updateFailed,
-removeConflict, removeFailed. They are deep JSON snapshots, not ops or
+removeConflict, removeFailed. Failed tags carry `message` and `kind`
+("refused" | "invalid"; batch `fail` gives "refused"; a record stored without
+kind restores as "refused"). They are deep JSON snapshots, not ops or
 overlays, persisted until retry/discard and restored at boot. Remote/base truth is already visible. `status.rejected` is in
 outbox order regardless of reply order, at most one per id; a write to the id
 clears it. `retry`/`discard` act only on the exact current record. Retry
 reapplies a copy through the normal optimistic path against current truth.
+Retry on an "invalid" rejection is a no-op that keeps it; only discard settles it.
 
 ## Persistence
 

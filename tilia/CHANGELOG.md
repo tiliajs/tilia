@@ -3,7 +3,7 @@
 tilia and @tilia/react.
 
 - 2026-12-06 **6.0.5**
-  - Fix notifications blocked after a throw in a `leaf` or `useTilia` render.
+  - Fix notifications blocked after a `leaf` or `useTilia` render that did not end.
 - 2026-12-03 **6.0.4**
   - Fix notifications blocked after a throw in `watch` or `batch`.
 - 2026-11-16 **6.0.3**

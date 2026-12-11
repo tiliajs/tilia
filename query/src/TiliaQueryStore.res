@@ -27,11 +27,11 @@ type change<'a> =
 @tag("rejection")
 type rejection<'a> =
   | @as("createConflict") CreateConflict({edited: 'a})
-  | @as("createFailed") CreateFailed({edited: 'a, message: string})
+  | @as("createFailed") CreateFailed({edited: 'a, message: string, kind: kind})
   | @as("updateConflict") UpdateConflict({base: 'a, edited: 'a})
-  | @as("updateFailed") UpdateFailed({base: 'a, edited: 'a, message: string})
+  | @as("updateFailed") UpdateFailed({base: 'a, edited: 'a, message: string, kind: kind})
   | @as("removeConflict") RemoveConflict({base: 'a})
-  | @as("removeFailed") RemoveFailed({base: 'a, message: string})
+  | @as("removeFailed") RemoveFailed({base: 'a, message: string, kind: kind})
 
 type status<'a> = {
   pending: int,
@@ -176,6 +176,10 @@ function parseRejection(value) {
   try {
     const r = JSON.parse(value);
     if (r && typeof r.seq === "number" && r.rejection && typeof r.rejection.rejection === "string") {
+      // Written before kinds existed, when every failure was a refusal.
+      if (r.rejection.rejection.endsWith("Failed") && r.rejection.kind === undefined) {
+        r.rejection.kind = "refused";
+      }
       return r;
     }
   } catch (_) {}
@@ -237,7 +241,8 @@ type answer<'a> = {
  *
  * `Conflict` hands back the row the backend holds and keeps the write
  * pending, so it rebases through `merge` and goes again. `Rejected` refuses
- * this one write and no other. `Transient` says nothing about the write at
+ * this one write and no other, as `Refused` unless its `kind` says `Invalid`.
+ * `Transient` says nothing about the write at
  * all — the batch stops there, and everything unanswered goes again later.
  */
 module Outcome = {
@@ -245,7 +250,7 @@ module Outcome = {
   type t<'a> =
     | @as("saved") Saved({value: 'a})
     | @as("conflict") Conflict({value: 'a})
-    | @as("rejected") Rejected({message: string})
+    | @as("rejected") Rejected({message: string, kind?: kind})
     | @as("transient") Transient
 }
 
@@ -259,7 +264,7 @@ module Removal = {
   @tag("outcome")
   type t =
     | @as("removed") Removed
-    | @as("rejected") Rejected({message: string})
+    | @as("rejected") Rejected({message: string, kind?: kind})
     | @as("transient") Transient
 }
 
@@ -362,8 +367,8 @@ let asRemote = (
             | Conflict({value}) =>
               channel.conflict(value)
               next(index + 1)
-            | Rejected({message}) =>
-              channel.reject(id(value), message)
+            | Rejected({message, ?kind}) =>
+              channel.reject(id(value), message, ~kind?)
               next(index + 1)
             | Transient => channel.retry()
             }
@@ -377,8 +382,8 @@ let asRemote = (
             | Removal.Removed =>
               channel.removed(rid)
               next(index + 1)
-            | Rejected({message}) =>
-              channel.reject(rid, message)
+            | Rejected({message, ?kind}) =>
+              channel.reject(rid, message, ~kind?)
               next(index + 1)
             | Transient => channel.retry()
             }
@@ -625,11 +630,11 @@ let connect = (
     | Clean(_) => throw(Invalid_argument("clean values cannot conflict"))
     }
 
-  let failed = (change, message) =>
+  let failed = (change, message, kind) =>
     switch change {
-    | Created({edited}) => CreateFailed({edited, message})
-    | Updated({base, edited}) => UpdateFailed({base, edited, message})
-    | Removed({base}) => RemoveFailed({base, message})
+    | Created({edited}) => CreateFailed({edited, message, kind})
+    | Updated({base, edited}) => UpdateFailed({base, edited, message, kind})
+    | Removed({base}) => RemoveFailed({base, message, kind})
     | Clean(_) => throw(Invalid_argument("clean values cannot fail"))
     }
 
@@ -713,7 +718,7 @@ let connect = (
 
         // Put the local value back where the server says it never moved, and
         // keep the refused work rather than losing it.
-        let revert = (entry: outboxOp<'a>, message) => {
+        let revert = (entry: outboxOp<'a>, message, kind) => {
           let change = entry.change
           confirmed(entry)
           switch change {
@@ -725,7 +730,7 @@ let connect = (
           | None => ()
           }
           switch change {
-          | Some(change) => addRejection(~seq=entry.seq, failed(change, message))
+          | Some(change) => addRejection(~seq=entry.seq, failed(change, message, kind))
           | None => ()
           }
         }
@@ -794,12 +799,12 @@ let connect = (
                 }
               }
             },
-            reject: (rid, message) => {
+            reject: (rid, message, ~kind=Refused) => {
               if !settled.contents {
                 switch findAny(rid) {
                 | Some(entry) =>
                   answered->Array.push(entry)
-                  Tilia.batch(() => revert(entry, message))
+                  Tilia.batch(() => revert(entry, message, kind))
                 | None => ()
                 }
               }
@@ -823,7 +828,7 @@ let connect = (
                 Tilia.batch(() =>
                   batch->Array.forEach(entry =>
                     if waiting(entry) {
-                      revert(entry, message)
+                      revert(entry, message, Refused)
                     }
                   )
                 )
@@ -1101,8 +1106,13 @@ let connect = (
   // The refused work goes back through the ordinary write path, so its change
   // is computed against the value that stands now, not the one it started
   // from. Copied on the way out: the record an app may still hold is history.
+  // An invalid write fails each time: it stays recorded until `discard`.
   let retry = rejection =>
-    if take(rejection) {
+    switch rejection {
+    | CreateFailed({kind: Invalid})
+    | UpdateFailed({kind: Invalid})
+    | RemoveFailed({kind: Invalid}) => ()
+    | _ if take(rejection) =>
       switch rejection {
       | CreateConflict({edited})
       | CreateFailed({edited})
@@ -1113,6 +1123,7 @@ let connect = (
       | RemoveFailed({base}) =>
         remove(id(base))
       }
+    | _ => ()
     }
 
   let lastPurgeAt = ref(Float.Constants.negativeInfinity)

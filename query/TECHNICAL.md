@@ -337,8 +337,8 @@ Upsert outcomes:
 - `saved(value)` maps to channel `set(value)` and confirms the operation.
 - `conflict(value)` maps to `conflict(value)`. The operation is answered but
   remains pending while merge attempts to rebase it.
-- `rejected(message)` maps to `reject(id, message)`, refusing only that
-  operation; the sequence continues.
+- `rejected(message, kind?)` maps to `reject(id, message, kind?)`, refusing
+  only that operation; the sequence continues.
 - `transient` maps to `retry()`, stops the sequence, and leaves that operation
   and everything later pending.
 
@@ -360,11 +360,12 @@ allows these replies:
 - `removed(id)` confirms one remove.
 - `conflict(value)` answers one operation with current remote truth but does
   not settle that operation.
-- `reject(id, message)` definitively refuses one operation.
+- `reject(id, message, kind?)` definitively refuses one operation. `kind` is
+  `"refused"` by default, or `"invalid"` for a fault in what the client sent.
 - `retry()` ends the batch and frees every unanswered operation for a later
   attempt.
 - `fail(message)` ends the batch and definitively refuses every unanswered
-  operation.
+  operation, as `"refused"`.
 
 The first terminal `retry` or `fail` wins. All later callbacks are ignored.
 Per-operation outcomes received before it stand; if a backend later rolls
@@ -378,7 +379,9 @@ which prevents a permanently conflicting backend from spinning.
 If merge declines, the operation leaves the outbox, remote truth is placed,
 and a conflict rejection is recorded. `reject` or `fail` also removes the
 operation, but restores its base (or forgets a rejected create) and records a
-failed rejection carrying the message. An unknown-id remove has no local
+failed rejection carrying the message and the kind. `retry` on an
+`"invalid"` rejection keeps it and queues nothing: the same write would fail
+again. A rejection stored before kinds existed is restored as `"refused"`. An unknown-id remove has no local
 change or base to preserve, so refusing it clears the operation without
 creating a rejection.
 

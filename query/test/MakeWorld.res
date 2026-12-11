@@ -92,7 +92,9 @@ module Papabase = {
     let upsert = card => {
       let actual = data->Dict.get(card.id)->Option.flatMap(c => c.version)->Option.getOr(0.0)
       let incoming = card.version->Option.getOr(0.0)
-      if incoming !== 0.0 && incoming !== actual {
+      if card.deck === "" {
+        respond(Error(`invalid card "${card.id}": no deck`))
+      } else if incoming !== 0.0 && incoming !== actual {
         respond(Error(`version conflict on "${card.id}"`))
       } else {
         let stored = {...card, version: actual +. 1.0}
@@ -262,7 +264,7 @@ module DexmeKv = {
  */
 module Rules = {
   type t = {
-    rejects: dict<string>,
+    rejects: dict<(string, TiliaQuery.kind)>,
     conflicts: dict<card>,
     mutable transientFrom: option<string>,
     mutable failAfter: option<(string, string)>,
@@ -321,7 +323,7 @@ module Rules = {
               later(() => channel.retry())
             | _ =>
               switch rules.rejects->Dict.get(oid) {
-              | Some(message) => later(() => channel.reject(oid, message))
+              | Some((message, kind)) => later(() => channel.reject(oid, message, ~kind))
               | None =>
                 switch rules.conflicts->Dict.get(oid) {
                 | Some(row) =>
@@ -569,7 +571,11 @@ module PapabaseStore = {
         ->Promise.thenResolve(result =>
           switch result {
           | Ok(saved) => reply(Saved({value: saved}))
-          | Error(message) => reply(Rejected({message: message}))
+          // The translation table an app keeps: its server's words for a
+          // fault become `Invalid`.
+          | Error(message) =>
+            let kind = message->String.startsWith("invalid") ? TiliaQuery.Invalid : Refused
+            reply(Rejected({message, kind}))
           }
         )
         ->ignore,

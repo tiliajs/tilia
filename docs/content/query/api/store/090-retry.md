@@ -16,6 +16,8 @@ label: store.retry(rejection)
 
 It acts only when the same rejection record is still present. A record already cleared or replaced is a no-op. Retrying a remove queues another remove; retrying a create or update queues the recorded `edited` value.
 
+An `invalid` rejection fails each time. `retry` keeps it and sends nothing: offer only [discard](api.html#discard) for it.
+
 ```typescript
 // The rejections panel. "Try again" queues the refused work as a new
 // optimistic write against the row as it stands now. The record is spent

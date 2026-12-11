@@ -47,11 +47,13 @@ declare const backend: {
   ): Promise<
     | { outcome: "saved"; value: Todo }
     | { outcome: "conflict"; value: Todo }
-    | { outcome: "rejected"; message: string }
+    | { outcome: "rejected"; message: string; kind?: "refused" | "invalid" }
   >;
   remove(
     id: string
-  ): Promise<"removed" | { outcome: "rejected"; message: string }>;
+  ): Promise<
+    "removed" | { outcome: "rejected"; message: string; kind?: "refused" | "invalid" }
+  >;
 };
 
 const persist = indexedDb({
@@ -186,7 +188,9 @@ in-memory query through `matches`, and append to the outbox. While online,
   store rebases through `merge` and leaves the operation pending for another
   heartbeat; if it cannot merge, remote truth wins and a rejection is
   recorded.
-- `{ outcome: "rejected", message }` definitively refuses that one operation.
+- `{ outcome: "rejected", message, kind? }` definitively refuses that one
+  operation. `kind` is `"refused"` (the default) when the rules say no, or
+  `"invalid"` when the client sent something wrong.
 - `"transient"` says nothing about the operation, stops the sequence, and
   leaves it and all later operations pending for a later `tick()` or
   reconnect.
@@ -214,7 +218,8 @@ if (rejection) {
 ```
 
 `retry` reapplies a copy as a new optimistic write against the value that
-stands now. `discard` only drops the context. Both are no-ops for a stale
+stands now. A failed rejection carries a `kind`: on an `"invalid"` one,
+`retry` keeps the record and sends nothing, so offer only `discard`. `discard` only drops the context. Both are no-ops for a stale
 record that has already been replaced or cleared. Writing to the same id also
 clears its existing rejection.
 

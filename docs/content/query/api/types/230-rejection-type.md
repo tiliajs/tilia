@@ -10,24 +10,35 @@ tags: []
 signature.ts: |-
   type Rejection<T> =
     | { rejection: "createConflict", edited: T }
-    | { rejection: "createFailed", edited: T, message: string }
+    | { rejection: "createFailed", edited: T, message: string, kind: RejectionKind }
     | { rejection: "updateConflict", base: T, edited: T }
-    | { rejection: "updateFailed", base: T, edited: T, message: string }
+    | { rejection: "updateFailed", base: T, edited: T, message: string, kind: RejectionKind }
     | { rejection: "removeConflict", base: T }
-    | { rejection: "removeFailed", base: T, message: string }
+    | { rejection: "removeFailed", base: T, message: string, kind: RejectionKind }
+
+  type RejectionKind = "refused" | "invalid"
 signature.res: |-
   @tag("rejection")
   type rejection<'a> =
     | @as("createConflict") CreateConflict({edited: 'a})
-    | @as("createFailed") CreateFailed({edited: 'a, message: string})
+    | @as("createFailed") CreateFailed({edited: 'a, message: string, kind: kind})
     | @as("updateConflict") UpdateConflict({base: 'a, edited: 'a})
-    | @as("updateFailed") UpdateFailed({base: 'a, edited: 'a, message: string})
+    | @as("updateFailed") UpdateFailed({base: 'a, edited: 'a, message: string, kind: kind})
     | @as("removeConflict") RemoveConflict({base: 'a})
-    | @as("removeFailed") RemoveFailed({base: 'a, message: string})
+    | @as("removeFailed") RemoveFailed({base: 'a, message: string, kind: kind})
+
+  type kind =
+    | @as("refused") Refused
+    | @as("invalid") Invalid
 label: Rejection
 ---
 
-`Rejection` records an optimistic create, update, or remove that was reverted. Conflict variants come from a remote value that `merge` could not reconcile, including one supplied through `WriteChannel.conflict`. Failed variants come from `WriteChannel.reject` or `fail` and carry the remote message.
+`Rejection` records an optimistic create, update, or remove that was reverted. Conflict variants come from a remote value that `merge` could not reconcile, including one supplied through `WriteChannel.conflict`. Failed variants come from `WriteChannel.reject` or `fail` and carry the remote message and a `kind`:
+
+- `refused` is the rules saying no. The same write may pass once they change, so [retry](api.html#retry) sends it again. This is the default.
+- `invalid` is a fault in what the client sent. It fails each time, so `retry` keeps the record and sends nothing; only [discard](api.html#discard) settles it.
+
+A rejection stored by 0.1, before kinds existed, is restored as `refused`.
 
 `edited` is the latest local edit. `base` is the value it started from, or the removed value. These fields are JSON-copied snapshots; the current remote value already stands in the store.
 

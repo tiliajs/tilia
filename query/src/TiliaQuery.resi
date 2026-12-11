@@ -43,6 +43,15 @@ type loadable<'a> = TiliaQuerySchema.loadable<'a> =
   | @as("noData") NoData({reason: reason})
 
 /**
+ * Why the remote refused one write. `Refused` is the rules saying no: the
+ * same write may pass once they change. `Invalid` is a fault in what the
+ * client sent: it fails each time, so `retry` keeps it and sends nothing.
+ */
+type kind = TiliaQuerySchema.kind =
+  | @as("refused") Refused
+  | @as("invalid") Invalid
+
+/**
  * An outbox operation: a local change not yet confirmed by the remote.
  * Removes carry only the id — a remove never requires a full value.
  */
@@ -55,7 +64,8 @@ type op<'a> = TiliaQueryStore.op<'a> =
  * Context for an optimistic operation that was reverted.
  *
  * `edited` is the latest local edit, `base` the value it started from
- * (or the removed value). Failed variants carry the remote's `message`.
+ * (or the removed value). Failed variants carry the remote's `message` and
+ * its `kind`.
  * The current remote value is already in memory.
  *
  * Both are snapshots, copied through JSON when the operation was refused:
@@ -64,11 +74,11 @@ type op<'a> = TiliaQueryStore.op<'a> =
 @tag("rejection")
 type rejection<'a> = TiliaQueryStore.rejection<'a> =
   | @as("createConflict") CreateConflict({edited: 'a})
-  | @as("createFailed") CreateFailed({edited: 'a, message: string})
+  | @as("createFailed") CreateFailed({edited: 'a, message: string, kind: kind})
   | @as("updateConflict") UpdateConflict({base: 'a, edited: 'a})
-  | @as("updateFailed") UpdateFailed({base: 'a, edited: 'a, message: string})
+  | @as("updateFailed") UpdateFailed({base: 'a, edited: 'a, message: string, kind: kind})
   | @as("removeConflict") RemoveConflict({base: 'a})
-  | @as("removeFailed") RemoveFailed({base: 'a, message: string})
+  | @as("removeFailed") RemoveFailed({base: 'a, message: string, kind: kind})
 
 /**
  * Local context presented when a remote value arrives. `Clean` carries the
@@ -307,6 +317,8 @@ module Store: {
      * against. The work is queued as a copy, so the record stays history even
      * once the row it describes is back in play. Acts only on the exact
      * record it is handed: a rejection already replaced or cleared is a no-op.
+     * An `Invalid` rejection fails each time: `retry` keeps it and sends
+     * nothing, and only `discard` settles it.
      */
     retry: rejection<'a> => unit,
     /** Drop a rejection without retrying it. Same exact-record rule as `retry`. */
@@ -348,7 +360,8 @@ module Store: {
    *
    * `Conflict` hands back the row the backend holds and keeps the write
    * pending, so it rebases through `merge` and goes again. `Rejected`
-   * refuses this one write and no other. `Transient` says nothing about the
+   * refuses this one write and no other, as `Refused` unless its `kind`
+   * says `Invalid`. `Transient` says nothing about the
    * write at all — the batch stops there, and everything unanswered goes
    * again later.
    */

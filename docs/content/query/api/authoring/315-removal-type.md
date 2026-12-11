@@ -10,12 +10,12 @@ tags: []
 signature.ts: |-
   type Removal =
     | "removed"
-    | { outcome: "rejected", message: string }
+    | { outcome: "rejected", message: string, kind?: RejectionKind }
     | "transient"
 signature.res: |-
   type Store.Removal.t =
     | @as("removed") Removed
-    | @as("rejected") Rejected({message: string})
+    | @as("rejected") Rejected({message: string, kind?: kind})
     | @as("transient") Transient
 label: Removal
 ---
@@ -24,7 +24,8 @@ label: Removal
 
 - `removed` / `Removed` confirms the deletion.
 - `rejected` / `Rejected` definitively refuses it and records the message
-  when the store has a base value for the remove. An unknown-id remove is
+  and its `kind` (`"refused"` unless it says `"invalid"`) when the store has
+  a base value for the remove. An unknown-id remove is
   cleared without a rejection because `removeFailed` requires that base.
 - `transient` / `Transient` leaves it unanswered, stops processing, and retries it later.
 

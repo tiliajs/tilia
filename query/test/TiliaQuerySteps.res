@@ -18,6 +18,12 @@ type mergeRecord = {
 }
 
 @scope("JSON") @val external parseRecord: string => queryRecord = "parse"
+let stripKind: string => string = %raw(`
+function stripKind(value) {
+  const entry = JSON.parse(value);
+  delete entry.rejection.kind;
+  return JSON.stringify(entry);
+}`)
 
 // Table cells arrive as strings. `version` is a number on the server, so a
 // row crossing into or out of it has to be converted.
@@ -184,7 +190,11 @@ given1("an {string} training app", ({step}, status: string) => {
   })
 
   step("the remote rejects {string} with {string}", (id: string, message: string) =>
-    rules.rejects->Dict.set(id, message)
+    rules.rejects->Dict.set(id, (message, TiliaQuery.Refused))
+  )
+
+  step("the remote rejects {string} as invalid with {string}", (id: string, message: string) =>
+    rules.rejects->Dict.set(id, (message, TiliaQuery.Invalid))
   )
 
   step("the remote stops rejecting {string}", (id: string) => rules.rejects->Dict.delete(id))
@@ -321,7 +331,15 @@ given1("an {string} training app", ({step}, status: string) => {
       DexmeIndex.parseCard(entry.value)
     )
 
-  step("the local store holds nothing", () => expect(storedRows()->Array.length).toBe(0))
+  // The entry as a version before kinds wrote it.
+  step("the stored rejection for {string} has no kind", (id: string) => {
+    let key = DexmeKv.kvKey(~tag="rejection", ~key=id)
+    dexme.entries._select(entry => entry.key === key)->Array.forEach(entry =>
+      dexme.entries.put({key, value: stripKind(entry.value)})->ignore
+    )
+  })
+
+    step("the local store holds nothing", () => expect(storedRows()->Array.length).toBe(0))
 
   // A query the store has no record of: it can scan its rows, but it cannot
   // know whether the query has rows it has never seen.
@@ -474,7 +492,18 @@ given1("an {string} training app", ({step}, status: string) => {
     expect(card.english).toBe(english)
   })
 
-  step("I discard the rejection for {string}", (id: string) =>
+  step("the rejection for {string} should be {string}", (id: string, expected: string) => {
+    let kind = switch findRejection(id) {
+    | TiliaQuery.CreateFailed({kind})
+    | TiliaQuery.UpdateFailed({kind})
+    | TiliaQuery.RemoveFailed({kind}) =>
+      (kind :> string)
+    | _ => "conflict"
+    }
+    expect(kind).toBe(expected)
+  })
+
+    step("I discard the rejection for {string}", (id: string) =>
     store.contents.discard(findRejection(id))
   )
 

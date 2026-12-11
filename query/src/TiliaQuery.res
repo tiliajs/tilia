@@ -23,6 +23,10 @@ type loadable<'a> = TiliaQuerySchema.loadable<'a> =
   | @as("loaded") Loaded({claim: claim, data: 'a})
   | @as("noData") NoData({reason: reason})
 
+type kind = TiliaQuerySchema.kind =
+  | @as("refused") Refused
+  | @as("invalid") Invalid
+
 @tag("op")
 type op<'a> = TiliaQueryStore.op<'a> =
   | @as("upsert") Upsert({value: 'a})
@@ -31,11 +35,11 @@ type op<'a> = TiliaQueryStore.op<'a> =
 @tag("rejection")
 type rejection<'a> = TiliaQueryStore.rejection<'a> =
   | @as("createConflict") CreateConflict({edited: 'a})
-  | @as("createFailed") CreateFailed({edited: 'a, message: string})
+  | @as("createFailed") CreateFailed({edited: 'a, message: string, kind: kind})
   | @as("updateConflict") UpdateConflict({base: 'a, edited: 'a})
-  | @as("updateFailed") UpdateFailed({base: 'a, edited: 'a, message: string})
+  | @as("updateFailed") UpdateFailed({base: 'a, edited: 'a, message: string, kind: kind})
   | @as("removeConflict") RemoveConflict({base: 'a})
-  | @as("removeFailed") RemoveFailed({base: 'a, message: string})
+  | @as("removeFailed") RemoveFailed({base: 'a, message: string, kind: kind})
 
 @tag("change")
 type change<'a> = TiliaQueryStore.change<'a> =

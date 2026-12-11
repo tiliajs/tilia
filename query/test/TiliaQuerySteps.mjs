@@ -10,6 +10,12 @@ import * as Stdlib_Option from "@rescript/runtime/lib/es6/Stdlib_Option.js";
 import * as Primitive_object from "@rescript/runtime/lib/es6/Primitive_object.js";
 import * as Primitive_option from "@rescript/runtime/lib/es6/Primitive_option.js";
 
+let stripKind = (function stripKind(value) {
+  const entry = JSON.parse(value);
+  delete entry.rejection.kind;
+  return JSON.stringify(entry);
+});
+
 function numericVersion(card) {
   let version = card.version;
   if (version === undefined) {
@@ -143,7 +149,16 @@ Vitest$1.Given("an {string} training app", (param, status) => {
     rules.conflicts[id] = row;
   });
   step("the remote rejects {string} with {string}", (id, message) => {
-    rules.rejects[id] = message;
+    rules.rejects[id] = [
+      message,
+      "refused"
+    ];
+  });
+  step("the remote rejects {string} as invalid with {string}", (id, message) => {
+    rules.rejects[id] = [
+      message,
+      "invalid"
+    ];
   });
   step("the remote stops rejecting {string}", id => Stdlib_Dict.$$delete(rules.rejects, id));
   step("the remote replies out of order", () => {
@@ -309,6 +324,15 @@ Vitest$1.Given("an {string} training app", (param, status) => {
   });
   let rowPrefix = MakeWorld.DexmeKv.prefix(TiliaQuery.Store.rowTag);
   let storedRows = () => dexme.entries._select(entry => entry.key.startsWith(rowPrefix)).map(entry => JSON.parse(entry.value));
+  step("the stored rejection for {string} has no kind", id => {
+    let key = MakeWorld.DexmeKv.kvKey("rejection", id);
+    dexme.entries._select(entry => entry.key === key).forEach(entry => {
+      dexme.entries.put({
+        key: key,
+        value: stripKind(entry.value)
+      });
+    });
+  });
   step("the local store holds nothing", () => Vitest.expect(storedRows().length).toBe(0));
   step("the query registry is empty", () => {
     dexme.entries._select(entry => entry.key.startsWith(MakeWorld.DexmeKv.prefix("query"))).forEach(entry => {
@@ -449,6 +473,22 @@ Vitest$1.Given("an {string} training app", (param, status) => {
     }
     Vitest.expect(card.english).toBe(english);
   });
+  step("the rejection for {string} should be {string}", (id, expected) => {
+    let match = findRejection(id);
+    let kind;
+    switch (match.rejection) {
+      case "updateFailed" :
+        kind = match.kind;
+        break;
+      case "createFailed" :
+      case "removeFailed" :
+        kind = match.kind;
+        break;
+      default:
+        kind = "conflict";
+    }
+    Vitest.expect(kind).toBe(expected);
+  });
   step("I discard the rejection for {string}", id => store.contents.discard(findRejection(id)));
   step("merge calls are cleared", () => {
     merge.calls.splice(0, merge.calls.length);
@@ -544,6 +584,7 @@ Vitest$1.Given("an {string} training app", (param, status) => {
 });
 
 export {
+  stripKind,
   numericVersion,
 }
 /*  Not a pure module */

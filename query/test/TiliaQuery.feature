@@ -876,6 +876,69 @@ Feature: Language training app
       | cat.es | spanish | cat     | gato        | 2    |
     Then status should have 0 rejected
 
+  # A refusal is the rules saying no: the same write can pass once they
+  # change, so `retry` sends it again. An invalid write is a fault in what the
+  # client sent: it fails each time, so `retry` keeps the record and sends
+  # nothing. Only `discard` settles it.
+
+  Scenario: a rejection is refused unless the remote says invalid
+    When I open the "Spanish" deck
+    And time passes
+    And I go "offline"
+    And I upsert
+      | id      | deck    | english | translation | seen |
+      | cat.es  | spanish | cat     | gato        | 1    |
+      | dog.es  | spanish | dog     | perro       | 1    |
+      | rain.es | spanish | rain    | lluvia      | 0    |
+    And the remote rejects "cat.es" with "forbidden"
+    And the remote fails the batch with "batch rejected" after "dog.es"
+    And I go "online"
+    And time passes
+    Then the rejection for "cat.es" should be "refused"
+    And the rejection for "rain.es" should be "refused"
+
+  Scenario: an invalid write cannot be retried
+    When I open the "Spanish" deck
+    And time passes
+    And the remote rejects "cat.es" as invalid with "bad deck"
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 9    |
+    And time passes
+    Then status should have rejection
+      | kind          | id     | base | edited | message  |
+      | update failed | cat.es | 0    | 9      | bad deck |
+    And the rejection for "cat.es" should be "invalid"
+    When the remote stops rejecting "cat.es"
+    And I retry the rejection for "cat.es"
+    And time passes
+    Then status should have 1 rejected
+    And status should have 0 pending
+    And remote should have
+      | id     | english | translation | seen |
+      | cat.es | cat     | gato        | 0    |
+    When I discard the rejection for "cat.es"
+    Then status should have 0 rejected
+
+  Scenario: an invalid remove is recorded as invalid
+    When I open the "Spanish" deck
+    And time passes
+    And the remote rejects "cat.es" as invalid with "unknown card"
+    And I remove "cat.es"
+    And time passes
+    Then status should have rejection
+      | kind          | id     | base | edited | message      |
+      | remove failed | cat.es | 0    |        | unknown card |
+    And the rejection for "cat.es" should be "invalid"
+
+  Scenario: an outcome store says a write is invalid
+    When the app describes its backend by outcomes
+    And I upsert
+      | id     | deck | english | translation | seen |
+      | cat.es |      | cat     | gato        | 4    |
+    And time passes
+    Then the rejection for "cat.es" should be "invalid"
+
   # A rejection is what was refused. The card moves on; the record does not.
 
   Scenario: a rejection keeps what was refused, not what happened after
@@ -976,6 +1039,36 @@ Feature: Language training app
     And remote should have
       | id     | english | translation | seen |
       | cat.es | cat     | gato        | 9    |
+
+  Scenario: a restored rejection keeps its kind
+    When I open the "Spanish" deck
+    And time passes
+    And the remote rejects "cat.es" as invalid with "bad deck"
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 9    |
+    And time passes
+    And I restart the app
+    Then the rejection for "cat.es" should be "invalid"
+    When the remote stops rejecting "cat.es"
+    And I retry the rejection for "cat.es"
+    And time passes
+    Then status should have 1 rejected
+
+  # A rejection stored before kinds existed was a refusal, as every rejection
+  # was then.
+
+  Scenario: a rejection stored without a kind is restored as refused
+    When I open the "Spanish" deck
+    And time passes
+    And the remote rejects "cat.es" with "forbidden"
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 9    |
+    And time passes
+    And the stored rejection for "cat.es" has no kind
+    And I restart the app
+    Then the rejection for "cat.es" should be "refused"
 
   Scenario: the local purge spares rows a rejection names
     When I open the "Spanish" deck

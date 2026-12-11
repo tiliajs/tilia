@@ -46,6 +46,12 @@ function make$1(network) {
   let upsert = card => {
     let actual = Stdlib_Option.getOr(Stdlib_Option.flatMap(data[card.id], c => c.version), 0.0);
     let incoming = Stdlib_Option.getOr(card.version, 0.0);
+    if (card.deck === "") {
+      return respond({
+        TAG: "Error",
+        _0: `invalid card "` + card.id + `": no deck`
+      });
+    }
     if (incoming !== 0.0 && incoming !== actual) {
       return respond({
         TAG: "Error",
@@ -267,9 +273,11 @@ function wrap(rules, network, remote) {
           exit = 1;
         }
         if (exit === 1) {
-          let message = rules.rejects[oid];
-          if (message !== undefined) {
-            later(() => channel.reject(oid, message));
+          let match = rules.rejects[oid];
+          if (match !== undefined) {
+            let kind = match[1];
+            let message = match[0];
+            later(() => channel.reject(oid, message, kind));
           } else {
             let row = rules.conflicts[oid];
             if (row !== undefined) {
@@ -280,14 +288,14 @@ function wrap(rules, network, remote) {
             }
           }
         }
-        let match = rules.failAfter;
-        if (match === undefined) {
+        let match$1 = rules.failAfter;
+        if (match$1 === undefined) {
           return;
         }
-        if (match[0] !== oid) {
+        if (match$1[0] !== oid) {
           return;
         }
-        let message$1 = match[1];
+        let message$1 = match$1[1];
         ended.contents = true;
         later(() => channel.fail(message$1));
       });
@@ -506,12 +514,14 @@ function make$9(papabase, online_, persist, merge) {
             outcome: "saved",
             value: result._0
           });
-        } else {
-          return reply({
-            outcome: "rejected",
-            message: result._0
-          });
         }
+        let message = result._0;
+        let kind = message.startsWith("invalid") ? "invalid" : "refused";
+        reply({
+          outcome: "rejected",
+          message: message,
+          kind: kind
+        });
       });
     },
     remove: (rid, reply) => {

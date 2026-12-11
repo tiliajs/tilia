@@ -22,6 +22,17 @@ type loadable<'a> =
   | @as("loaded") Loaded({claim: claim, data: 'a})
   | @as("noData") NoData({reason: reason})
 
+// === Write model
+
+/**
+ * Why the remote refused one write. `Refused` is the rules saying no: the
+ * same write may pass once they change. `Invalid` is a fault in what the
+ * client sent: it fails each time, so it cannot be retried.
+ */
+type kind =
+  | @as("refused") Refused
+  | @as("invalid") Invalid
+
 module Channel = {
   /**
    * Read channel handed to `remote.fetch`.
@@ -98,11 +109,12 @@ module Channel = {
    *
    * `reject` refuses one operation: it reverts that write and records it.
    * Order does not imply dependency, so reverting unrelated writes would
-   * record rejections that are false.
+   * record rejections that are false. Its `kind` is `Refused` unless the
+   * remote says `Invalid`.
    *
    * `retry` keeps unanswered ops pending, for a failure that says nothing
    * about the writes themselves. `fail` rejects every operation in the
-   * current push that has not yet received an outcome; earlier outcomes
+   * current push that has not yet received an outcome, as `Refused`; earlier outcomes
    * remain unchanged, so a server that acknowledged an operation and then
    * rolled it back has to say so through `receive`.
    *
@@ -113,7 +125,7 @@ module Channel = {
     set: 'a => unit,
     removed: string => unit,
     conflict: 'a => unit,
-    reject: (string, string) => unit,
+    reject: (string, string, ~kind: kind=?) => unit,
     retry: unit => unit,
     fail: string => unit,
   }

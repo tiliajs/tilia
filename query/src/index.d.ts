@@ -47,22 +47,29 @@ export type Loadable<T> =
 export type Op<T> = { op: "upsert"; value: T } | { op: "remove"; id: string };
 
 /**
+ * Why the remote refused one write. `refused` is the rules saying no: the
+ * same write may pass once they change. `invalid` is a fault in what the
+ * client sent: it fails each time, so `retry` keeps it and sends nothing.
+ */
+export type RejectionKind = "refused" | "invalid";
+
+/**
  * Context for an optimistic operation that was reverted.
  *
  * `edited` is the latest local edit, `base` the value it started from (or
- * the removed value). Failed variants carry the remote's `message`. The
- * current remote value is already in memory.
+ * the removed value). Failed variants carry the remote's `message` and its
+ * `kind`. The current remote value is already in memory.
  *
  * Both are snapshots, copied through JSON when the operation was refused:
  * the row moves on, the record does not.
  */
 export type Rejection<T> =
   | { rejection: "createConflict"; edited: T }
-  | { rejection: "createFailed"; edited: T; message: string }
+  | { rejection: "createFailed"; edited: T; message: string; kind: RejectionKind }
   | { rejection: "updateConflict"; base: T; edited: T }
-  | { rejection: "updateFailed"; base: T; edited: T; message: string }
+  | { rejection: "updateFailed"; base: T; edited: T; message: string; kind: RejectionKind }
   | { rejection: "removeConflict"; base: T }
-  | { rejection: "removeFailed"; base: T; message: string };
+  | { rejection: "removeFailed"; base: T; message: string; kind: RejectionKind };
 
 /**
  * Local context presented when a remote value arrives. `clean` carries the
@@ -116,8 +123,9 @@ export type LocalChannel<T> = {
  * `conflict` hands back the server's row for one operation and keeps it
  * pending, so the local change rebases through `merge` and the heartbeat
  * pushes it again. `reject` refuses one operation and no other: order does
- * not imply dependency. `retry` says nothing about the writes themselves and
- * ends the push. `fail` rejects every operation not yet answered; earlier
+ * not imply dependency. Its `kind` is `refused` unless the remote says
+ * `invalid`. `retry` says nothing about the writes themselves and ends the
+ * push. `fail` rejects every operation not yet answered, as `refused`; earlier
  * outcomes stand, so a server that acknowledged an operation and then rolled
  * it back has to say so through `receive`.
  *
@@ -128,7 +136,7 @@ export type WriteChannel<T> = {
   set: (value: T) => void;
   removed: (id: string) => void;
   conflict: (value: T) => void;
-  reject: (id: string, message: string) => void;
+  reject: (id: string, message: string, kind?: RejectionKind) => void;
   retry: () => void;
   fail: (message: string) => void;
 };
@@ -257,19 +265,22 @@ export type Answer<T> = {
  *
  * `conflict` hands back the row the backend holds and keeps the write
  * pending, so it rebases through `merge` and goes again. `rejected` refuses
- * this one write and no other. `transient` says nothing about the write at
+ * this one write and no other, as `refused` unless its `kind` says `invalid`. `transient` says nothing about the write at
  * all — the batch stops there, and everything unanswered goes again later.
  */
 export type Outcome<T> =
   | { outcome: "saved"; value: T }
   | { outcome: "conflict"; value: T }
-  | { outcome: "rejected"; message: string }
+  | { outcome: "rejected"; message: string; kind?: RejectionKind }
   | "transient";
 
 /** What became of one remove. Its own type, and not a variant of
  * {@link Outcome}: a shared one would let `saved` answer a remove, which
  * matches no operation and hangs it forever. */
-export type Removal = "removed" | { outcome: "rejected"; message: string } | "transient";
+export type Removal =
+  | "removed"
+  | { outcome: "rejected"; message: string; kind?: RejectionKind }
+  | "transient";
 
 /** Configuration for `Store.make`: a backend described by what it does when
  * asked. */
@@ -363,7 +374,9 @@ export type Store<T> = {
    * against the value that stands now rather than the one it was refused
    * against. The work is queued as a copy, so the record stays history even
    * once the row it describes is back in play. Acts only on the exact record
-   * it is handed: a rejection already replaced or cleared is a no-op.
+   * it is handed: a rejection already replaced or cleared is a no-op. An
+   * `invalid` rejection fails each time: `retry` keeps it and sends nothing,
+   * and only `discard` settles it.
    */
   retry: (rejection: Rejection<T>) => void;
   /** Drop a rejection without retrying it. Same exact-record rule as

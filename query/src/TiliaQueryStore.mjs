@@ -75,6 +75,10 @@ let parseRejection = (function parseRejection(value) {
   try {
     const r = JSON.parse(value);
     if (r && typeof r.seq === "number" && r.rejection && typeof r.rejection.rejection === "string") {
+      // Written before kinds existed, when every failure was a refusal.
+      if (r.rejection.rejection.endsWith("Failed") && r.rejection.kind === undefined) {
+        r.rejection.kind = "refused";
+      }
       return r;
     }
   } catch (_) {}
@@ -171,7 +175,7 @@ function asRemote(id, online, find, upsert, remove) {
                 channel.conflict(outcome.value);
                 return next(index + 1 | 0);
               case "rejected" :
-                channel.reject(id(value), outcome.message);
+                channel.reject(id(value), outcome.message, outcome.kind);
                 return next(index + 1 | 0);
             }
           }));
@@ -185,7 +189,7 @@ function asRemote(id, online, find, upsert, remove) {
             channel.removed(rid);
             return next(index + 1 | 0);
           } else {
-            channel.reject(rid, outcome.message);
+            channel.reject(rid, outcome.message, outcome.kind);
             return next(index + 1 | 0);
           }
         }));
@@ -456,7 +460,7 @@ function connect(param, binding) {
         };
     }
   };
-  let failed = (change, message) => {
+  let failed = (change, message, kind) => {
     switch (change.change) {
       case "clean" :
         throw {
@@ -468,20 +472,23 @@ function connect(param, binding) {
         return {
           rejection: "createFailed",
           edited: change.edited,
-          message: message
+          message: message,
+          kind: kind
         };
       case "updated" :
         return {
           rejection: "updateFailed",
           base: change.base,
           edited: change.edited,
-          message: message
+          message: message,
+          kind: kind
         };
       case "removed" :
         return {
           rejection: "removeFailed",
           base: change.base,
-          message: message
+          message: message,
+          kind: kind
         };
     }
   };
@@ -632,7 +639,7 @@ function connect(param, binding) {
         return false;
       }
     });
-    let revert = (entry, message) => {
+    let revert = (entry, message, kind) => {
       let change = entry.change;
       confirmed(entry);
       if (change !== undefined) {
@@ -649,7 +656,7 @@ function connect(param, binding) {
         }
       }
       if (change !== undefined) {
-        return addRejection(entry.seq, failed(change, message));
+        return addRejection(entry.seq, failed(change, message, kind));
       }
     };
     remote.push(batch.map(entry => entry.op), {
@@ -750,14 +757,15 @@ function connect(param, binding) {
         confirmed(entry);
         place(value);
       },
-      reject: (rid, message) => {
+      reject: (rid, message, kindOpt) => {
+        let kind = kindOpt !== undefined ? kindOpt : "refused";
         if (settled.contents) {
           return;
         }
         let entry = findAny(rid);
         if (entry !== undefined) {
           answered.push(entry);
-          return Tilia.batch(() => revert(entry, message));
+          return Tilia.batch(() => revert(entry, message, kind));
         }
       },
       retry: () => {
@@ -778,7 +786,7 @@ function connect(param, binding) {
           return Tilia.batch(() => {
             batch.forEach(entry => {
               if (waiting(entry)) {
-                return revert(entry, message);
+                return revert(entry, message, "refused");
               }
             });
           });
@@ -1094,6 +1102,23 @@ function connect(param, binding) {
     take(rejection);
   };
   let retry = rejection => {
+    switch (rejection.rejection) {
+      case "createFailed" :
+        if (rejection.kind !== "refused") {
+          return;
+        }
+        break;
+      case "updateFailed" :
+        if (rejection.kind !== "refused") {
+          return;
+        }
+        break;
+      case "removeFailed" :
+        if (rejection.kind !== "refused") {
+          return;
+        }
+        break;
+    }
     if (!take(rejection)) {
       return;
     }
