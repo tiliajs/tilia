@@ -546,7 +546,7 @@ Feature: Language training app
     # answer this id with `conflict` once.
     And the remote conflicts "cat.es" with
       | id     | deck    | english | translation | seen | version |
-      | cat.es | spanish | cat     | gato        | 0    | 7       |
+      | cat.es | spanish | Cat     | gato        | 0    | 7       |
     And I upsert
       | id     | deck    | english | translation | seen |
       | cat.es | spanish | cat     | gato        | 1    |
@@ -560,7 +560,232 @@ Feature: Language training app
     # rebased write carries no version.
     And remote should have
       | id     | english | translation | seen | version |
-      | cat.es | cat     | gato        | 1    | 8       |
+      | cat.es | Cat     | gato        | 1    | 8       |
+
+  # A write that the merge leaves as it was gets the same answer again, at
+  # each heartbeat and forever. It is recorded, and not sent a second time.
+
+  Scenario: a conflict that the merge does not change is recorded
+    When the app gives no merge
+    And I open the "Spanish" deck
+    And time passes
+    And the remote conflicts "rain.es" with
+      | id      | deck    | english | translation | seen | version |
+      | rain.es | spanish | rain    | lluvia      | 0    | 1       |
+    And I upsert
+      | id      | deck    | english | translation | seen |
+      | rain.es | spanish | rain    | lluvia      | 3    |
+    And time passes
+    Then status should have 0 pending
+    And the conflict for "rain.es" should hold
+      | side   | english | translation | seen |
+      | edited | rain    | lluvia      | 3    |
+      | remote | rain    | lluvia      | 0    |
+    And the remote push should have been attempted 1 times
+
+  # The rebase can come before the answer: a delivery changes the write while
+  # the push that carried the old one is still out.
+
+  Scenario: a write rebased while its push was out is sent again
+    When the app merges by member and ignores "version"
+    And I open the "Spanish" deck
+    And time passes
+    And the remote conflicts "cat.es" with
+      | id     | deck    | english | translation | seen | version |
+      | cat.es | spanish | Cat     | gato        | 0    | 7       |
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 1    |
+    And the subscription changes
+      | id     | deck    | english | translation | seen | version |
+      | cat.es | spanish | Cat     | gato        | 0    | 7       |
+    And time passes
+    Then status should have 1 pending
+    And status should have 0 rejected
+
+  # Member by member. Without a `merge` of its own, an app gets this one: a
+  # member the person did not edit takes the remote value, and an edit stands
+  # while the remote did not change the same member.
+
+  Scenario: a refresh keeps a pending edit of another member
+    When the app gives no merge
+    And I open the "Spanish" deck
+    And time passes
+    And I go "offline"
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | el gato     | 0    |
+    And the subscription changes
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | Cat     | gato        | 4    |
+    Then status should have 1 pending
+    And status should have 0 rejected
+    And the screen should show "cat.es Cat el gato 4"
+    When I go "online"
+    And time passes
+    Then status should have 0 pending
+    And remote should have
+      | id     | english | translation | seen |
+      | cat.es | Cat     | el gato     | 4    |
+
+  Scenario: an edit restored after a restart shows each rebase
+    When the app gives no merge
+    And I open the "Spanish" deck
+    And time passes
+    And I go "offline"
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | el gato     | 0    |
+    And I close the deck
+    And I restart the app
+    And I open the "Spanish" deck
+    And the subscription changes
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 4    |
+    And the subscription changes
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 5    |
+    Then status should have 1 pending
+    And the screen should show "cat.es cat el gato 5"
+
+  Scenario: a refresh equal to the base keeps a pending edit
+    When the app gives no merge
+    And I open the "Spanish" deck
+    And time passes
+    And I go "offline"
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | el gato     | 0    |
+    And the subscription changes
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 0    |
+    Then status should have 1 pending
+    And status should have 0 rejected
+
+  # One member both sides changed is enough: the remote row wins whole, and
+  # the record holds the three versions as they were.
+
+  Scenario: the same member changed on both sides is a conflict
+    When the app gives no merge
+    And I open the "Spanish" deck
+    And time passes
+    And I go "offline"
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | el gato     | 0    |
+    And the subscription changes
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | Cat     | la gata     | 4    |
+    Then status should have 0 pending
+    And the screen should show "cat.es Cat la gata 4"
+    And the conflict for "cat.es" should hold
+      | side   | english | translation | seen |
+      | base   | cat     | gato        | 0    |
+      | edited | cat     | el gato     | 0    |
+      | remote | Cat     | la gata     | 4    |
+
+  Scenario: the same value written on both sides is no conflict
+    When the app gives no merge
+    And I open the "Spanish" deck
+    And time passes
+    And I go "offline"
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | el gato     | 0    |
+    And the subscription changes
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | el gato     | 4    |
+    Then status should have 1 pending
+    And status should have 0 rejected
+    And the screen should show "cat.es cat el gato 4"
+
+  Scenario: a pending create and a pending remove stand after a refresh
+    When the app gives no merge
+    And I open the "Spanish" deck
+    And time passes
+    And I go "offline"
+    And I upsert
+      | id      | deck    | english | translation | seen |
+      | rain.es | spanish | rain    | lluvia      | 0    |
+    And I remove "cat.es"
+    And the subscription changes
+      | id      | deck    | english | translation | seen |
+      | rain.es | spanish | rain    | la lluvia   | 2    |
+      | cat.es  | spanish | cat     | gato        | 2    |
+    Then status should have 2 pending
+    And status should have 0 rejected
+    And I should see "fresh" loaded with data
+      | id      | english | translation | seen |
+      | dog.es  | dog     | perro       | 0    |
+      | rain.es | rain    | lluvia      | 0    |
+
+  # `ignore` names what the remote computes. An edit of it never counts.
+
+  Scenario: an ignored member takes the remote value and never conflicts
+    When the app merges by member and ignores "seen"
+    And I open the "Spanish" deck
+    And time passes
+    And I go "offline"
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | el gato     | 1    |
+    And the subscription changes
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 7    |
+    Then status should have 1 pending
+    And status should have 0 rejected
+    And the screen should show "cat.es cat el gato 7"
+
+  # Edited in place, the row is its own base: what it was before is gone, so
+  # nothing can tell the edit from the rest. It is recorded, never dropped.
+
+  Scenario: a card edited in place is never lost without a record
+    When the app gives no merge
+    And I open the "Spanish" deck
+    And time passes
+    And I go "offline"
+    And I edit the english of "cat.es" in place to "kitty"
+    And the subscription changes
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 4    |
+    Then status should have 0 pending
+    And the conflict for "cat.es" should hold
+      | side   | english | translation | seen |
+      | base   | kitty   | gato        | 0    |
+      | edited | kitty   | gato        | 0    |
+      | remote | cat     | gato        | 4    |
+
+  Scenario: a deletion leaves a conflict with no remote row
+    When the app gives no merge
+    And I open the "Spanish" deck
+    And time passes
+    And I go "offline"
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | el gato     | 0    |
+    And the subscription removes "cat.es"
+    Then the conflict for "cat.es" should hold
+      | side   | english | translation | seen |
+      | base   | cat     | gato        | 0    |
+      | edited | cat     | el gato     | 0    |
+
+  Scenario: a conflict stored without its remote row comes back
+    When the app gives no merge
+    And I open the "Spanish" deck
+    And time passes
+    And I go "offline"
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | el gato     | 0    |
+    And the subscription changes
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | la gata     | 0    |
+    And the stored rejection for "cat.es" has no remote
+    And I restart the app
+    Then the conflict for "cat.es" should hold
+      | side   | english | translation | seen |
+      | base   | cat     | gato        | 0    |
+      | edited | cat     | el gato     | 0    |
 
   Scenario: one rejected write does not affect the others
     When I open the "Spanish" deck

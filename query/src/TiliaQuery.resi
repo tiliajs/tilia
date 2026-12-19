@@ -66,18 +66,19 @@ type op<'a> = TiliaQueryStore.op<'a> =
  * `edited` is the latest local edit, `base` the value it started from
  * (or the removed value). Failed variants carry the remote's `message` and
  * its `kind`.
- * The current remote value is already in memory.
+ * Conflict variants carry the `remote` row the edit met. It is absent when
+ * the remote deleted the row, and on a record stored before 0.3.0.
  *
- * Both are snapshots, copied through JSON when the operation was refused:
+ * All are snapshots, copied through JSON when the operation was refused:
  * the row moves on, the record does not.
  */
 @tag("rejection")
 type rejection<'a> = TiliaQueryStore.rejection<'a> =
-  | @as("createConflict") CreateConflict({edited: 'a})
+  | @as("createConflict") CreateConflict({edited: 'a, remote?: 'a})
   | @as("createFailed") CreateFailed({edited: 'a, message: string, kind: kind})
-  | @as("updateConflict") UpdateConflict({base: 'a, edited: 'a})
+  | @as("updateConflict") UpdateConflict({base: 'a, edited: 'a, remote?: 'a})
   | @as("updateFailed") UpdateFailed({base: 'a, edited: 'a, message: string, kind: kind})
-  | @as("removeConflict") RemoveConflict({base: 'a})
+  | @as("removeConflict") RemoveConflict({base: 'a, remote?: 'a})
   | @as("removeFailed") RemoveFailed({base: 'a, message: string, kind: kind})
 
 /**
@@ -359,7 +360,8 @@ module Store: {
    * `reject`, `Transient` is `retry`.
    *
    * `Conflict` hands back the row the backend holds and keeps the write
-   * pending, so it rebases through `merge` and goes again. `Rejected`
+   * pending, so it rebases through `merge` and goes again. A write the merge
+   * leaves as it was sent is recorded as a conflict instead. `Rejected`
    * refuses this one write and no other, as `Refused` unless its `kind`
    * says `Invalid`. `Transient` says nothing about the
    * write at all — the batch stops there, and everything unanswered goes
@@ -379,6 +381,28 @@ module Store: {
    * never pushes.
    */
   let online: unit => Tilia.signal<bool>
+
+  /** What `byMember` leaves to the remote. */
+  type byMember = TiliaQueryStore.byMember = {
+    /** Members the remote owns: they always take the remote value and never
+     conflict. */
+    ignore?: array<string>,
+  }
+
+  /**
+   * The three-way merge, member by member, and what `merge` defaults to.
+   *
+   * On an update, a member the person did not edit takes the remote value,
+   * and an edit stands while the remote did not change the same member. One
+   * member changed on both sides to different values makes the whole row a
+   * conflict. A clean row is replaced by the remote one; a pending create or
+   * remove stands.
+   *
+   * Only the members of the row itself are told apart: a nested object is one
+   * value, compared as JSON. A row edited in place is its own base, so it is
+   * a conflict: give `upsert` a copy.
+   */
+  let byMember: byMember => (~change: change<'a>, ~remote: 'a) => bool
 
   /** Configuration for `make`: a backend described by what it does when
    asked. */
@@ -424,7 +448,7 @@ module Store: {
     /**
      * Merge a remote value into the local value in place. Runs inside
      * `Tilia.batch`. Return true when merged; false records the corresponding
-     * conflict and keeps the remote value.
+     * conflict and keeps the remote value. Default: `byMember({})`.
      */
     merge?: (~change: change<'a>, ~remote: 'a) => bool,
     expiry?: expiry,

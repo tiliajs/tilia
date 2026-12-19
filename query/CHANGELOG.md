@@ -2,6 +2,14 @@
 
 @tilia/query.
 
+- 2026-12-19 **0.3.0**
+  - Merge member by member when the app gives no `merge`: a refresh keeps a
+    pending edit of another member. Also exported as `Store.byMember({ignore})`.
+    **Breaking**
+  - Add the `remote` row to conflict rejections.
+  - Record a conflict when the merge does not change the write, instead of
+    sending it again at each tick. **Breaking**
+  - Fix a view that did not show what a merge changed in a pending write.
 - 2026-12-11 **0.2.0**
   - Add a rejection `kind`, `"refused"` or `"invalid"`. An invalid write cannot be retried.
 - 2026-10-16 **0.1.1**

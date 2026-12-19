@@ -336,7 +336,7 @@ Upsert outcomes:
 
 - `saved(value)` maps to channel `set(value)` and confirms the operation.
 - `conflict(value)` maps to `conflict(value)`. The operation is answered but
-  remains pending while merge attempts to rebase it.
+  remains pending when merge rebases it.
 - `rejected(message, kind?)` maps to `reject(id, message, kind?)`, refusing
   only that operation; the sequence continues.
 - `transient` maps to `retry()`, stops the sequence, and leaves that operation
@@ -376,6 +376,36 @@ local edit is mutated in place, rebased on the remote row, persisted, and
 left pending for the next heartbeat. It is not immediately pushed again,
 which prevents a permanently conflicting backend from spinning.
 
+An upsert that is equal to what was sent after the merge is recorded as a
+conflict: the same write would get the same answer at each heartbeat. The
+comparison is with the copy given to `push`, because a delivery can rebase the
+write while that push is out. A remove carries only an id, so it stays
+pending.
+
+### The default merge
+
+`Store.byMember({ignore})` is the `merge` of an app that gives none. For an
+`updated` change it looks at each top-level member:
+
+| edited = base | remote = base | Result |
+| --- | --- | --- |
+| yes | any | take the remote value |
+| no | yes | keep the edit |
+| no | no | conflict, except when edited = remote |
+
+One conflicting member makes the whole row a conflict. Every member is checked
+before one is written, so a declined merge leaves `edited` intact for the
+rejection. Members compare through `sortedStringify`, and a nested object is
+one value. A member missing from `edited` counts as removed by the person.
+
+`clean` takes the remote row. `created` and `removed` keep the local side.
+Members in `ignore` always take the remote value, also on `created`.
+
+When the app edits a row in place, `base` and `edited` are one object. The
+merge declines, because no member can show an edit.
+
+The outbox holds the reactive row, so a view sees what a merge writes.
+
 If merge declines, the operation leaves the outbox, remote truth is placed,
 and a conflict rejection is recorded. `reject` or `fail` also removes the
 operation, but restores its base (or forgets a rejected create) and records a
@@ -391,17 +421,18 @@ Rejections are contextual history, not queued operations or overlays. Their
 variants preserve the local story:
 
 ```text
-createConflict { edited }
+createConflict { edited, remote? }
 createFailed   { edited, message }
-updateConflict { base, edited }
+updateConflict { base, edited, remote? }
 updateFailed   { base, edited, message }
-removeConflict { base }
+removeConflict { base, remote? }
 removeFailed   { base, message }
 ```
 
 At the refusal boundary the whole record is deep-copied through JSON.
-Subsequent edits to a live row cannot change the rejection's `base` or
-`edited` snapshots.
+Subsequent edits to a live row cannot change the rejection's `base`, `edited`
+or `remote` snapshots. `remote` is absent when the remote deleted the row, and
+on a record stored before 0.3.0.
 
 `status.rejected` is kept in outbox sequence order regardless of reply order.
 This makes a refused cascade appear cause-first. There is at most one

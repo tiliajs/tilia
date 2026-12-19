@@ -30,7 +30,7 @@ label: Change
 - `updated` carries the original `base` and latest `edited` value.
 - `removed` carries the value removed locally.
 
-The callback runs inside `Tilia.batch`. Mutate the local object in place and return `true` to merge. Return `false` to keep remote truth and record the corresponding conflict.
+The callback runs inside `Tilia.batch`. Mutate the local object in place and return `true` to merge. Return `false` to keep remote truth and record the corresponding conflict. Without a `merge`, the store uses [Store.byMember](api.html#store-by-member).
 
 ```typescript
 // Field-level merge. Alice changed `back`; Nora, elsewhere, `seen`. Keep both:

@@ -15,8 +15,8 @@ The common answers are both small betrayals: refetch and let the server's copy s
 ### Three versions on the table
 
 When a fetched value, inbound delivery, or conflict response meets a row
-already known locally, the store calls the `merge` function given to
-`Store.make` for two related jobs. A successful save confirmation is already
+already known locally, the store calls `merge` — its own, field by field, or
+the function given to `Store.make` — for two related jobs. A successful save confirmation is already
 authoritative and replaces the row directly.
 
 1. fold remote fields into the existing object in place, preserving its reactive identity, and
@@ -40,7 +40,7 @@ Return `true`, and the merged value stands. If this happened while an operation 
 
 ### When a human must choose
 
-Recorded disagreements — and mutations the server definitively refuses — land in `store.status.rejected`. Each record carries the local side of its story: what the row was, what was written, and the server's message when there is one. Server truth is already visible through the query. The records remain in outbox order even if replies arrived differently, so a chain of dependent edits can be considered cause first.
+Recorded disagreements — and mutations the server definitively refuses — land in `store.status.rejected`. Each record carries the local side of its story: what the row was, what was written, the row it met on the server, and the server's message when there is one. Server truth is already visible through the query. The records remain in outbox order even if replies arrived differently, so a chain of dependent edits can be considered cause first.
 
 ```typescript
 const tryAgain = (rejection: Rejection<Card>) =>

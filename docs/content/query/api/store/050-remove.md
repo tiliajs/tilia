@@ -16,7 +16,7 @@ label: store.remove(id)
 
 The optimistic removal continues to overlay incoming query answers until
 confirmed. A conflict is offered to `merge`: an accepted merge updates the
-saved base and keeps the remove pending, while a declined or missing merge
+saved base and keeps the remove pending, while a declined merge
 keeps remote truth and records the removed value as the rejection's `base`.
 A definitive rejection restores and records the base when one is known; an
 unknown-id remove has no value from which to make a rejection. Writing the

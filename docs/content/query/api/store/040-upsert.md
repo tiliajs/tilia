@@ -16,10 +16,14 @@ label: store.upsert(value)
 
 Writing an id clears its current rejection. A saved confirmation replaces the
 value with authoritative server data. A conflict is offered to `merge`: an
-accepted merge rebases the write and keeps it pending, while a declined or
-missing merge keeps remote truth and records a conflict
-[Rejection](api.html#rejection-type). A definitive rejection reverts the
+accepted merge rebases the write and keeps it pending, while a declined
+merge, or one that leaves the write as it was sent, keeps remote truth and
+records a conflict [Rejection](api.html#rejection-type). A definitive rejection reverts the
 optimistic change and records its message.
+
+Give it a copy, as below. A row edited in place has lost the version it
+started from, so the default [merge](api.html#store-by-member) can only record
+a conflict.
 
 ```typescript
 // Alice passes a card in a tunnel. The deck view moves on now — the row is

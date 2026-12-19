@@ -571,18 +571,24 @@ function makeOutcomes(dexme, mergeOpt, papabase, now, online_) {
   });
 }
 
-function make$11(dexme, indexedOpt, live, push, rules, mergeOpt, onError, papabase, now, online_) {
+function make$11(dexme, indexedOpt, live, push, rules, mergeOpt, mergingOpt, onError, papabase, now, online_) {
   let indexed = indexedOpt !== undefined ? indexedOpt : false;
   let merge = mergeOpt !== undefined ? mergeOpt : ({
       accepted: true,
       calls: []
     });
+  let merging = mergingOpt !== undefined ? mergingOpt : "Recorded";
   let remote = make$3(papabase, online_);
   let remote$1 = live !== undefined ? wrap$1(live, papabase, remote) : remote;
   let remote$2 = rules !== undefined ? wrap(rules, papabase._network, remote$1) : remote$1;
   let remote$3 = push !== undefined ? wrap$2(push, remote$2) : remote$2;
   let sort = _query => (array => array.toSorted(sortBySeen));
-  let mergeValues = (change, remote) => run(merge, change, remote);
+  let merge$1;
+  merge$1 = typeof merging !== "object" ? (
+      merging === "Recorded" ? (change, remote) => run(merge, change, remote) : undefined
+    ) : TiliaQuery.Store.byMember({
+      ignore: merging._0
+    });
   let persist = Stdlib_Option.map(dexme, make$4);
   let lookup = indexed && dexme !== undefined ? (query, channel) => make$10(dexme, query, channel) : undefined;
   return TiliaQuery.make({
@@ -592,7 +598,7 @@ function make$11(dexme, indexedOpt, live, push, rules, mergeOpt, onError, papaba
       remote: remote$3,
       persist: persist,
       lookup: lookup,
-      merge: mergeValues
+      merge: merge$1
     }),
     now: now,
     sort: sort,

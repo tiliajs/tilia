@@ -58,17 +58,18 @@ export type RejectionKind = "refused" | "invalid";
  *
  * `edited` is the latest local edit, `base` the value it started from (or
  * the removed value). Failed variants carry the remote's `message` and its
- * `kind`. The current remote value is already in memory.
+ * `kind`. Conflict variants carry the `remote` row the edit met. It is absent
+ * when the remote deleted the row, and on a record stored before 0.3.0.
  *
- * Both are snapshots, copied through JSON when the operation was refused:
+ * All are snapshots, copied through JSON when the operation was refused:
  * the row moves on, the record does not.
  */
 export type Rejection<T> =
-  | { rejection: "createConflict"; edited: T }
+  | { rejection: "createConflict"; edited: T; remote?: T }
   | { rejection: "createFailed"; edited: T; message: string; kind: RejectionKind }
-  | { rejection: "updateConflict"; base: T; edited: T }
+  | { rejection: "updateConflict"; base: T; edited: T; remote?: T }
   | { rejection: "updateFailed"; base: T; edited: T; message: string; kind: RejectionKind }
-  | { rejection: "removeConflict"; base: T }
+  | { rejection: "removeConflict"; base: T; remote?: T }
   | { rejection: "removeFailed"; base: T; message: string; kind: RejectionKind };
 
 /**
@@ -122,7 +123,8 @@ export type LocalChannel<T> = {
  *
  * `conflict` hands back the server's row for one operation and keeps it
  * pending, so the local change rebases through `merge` and the heartbeat
- * pushes it again. `reject` refuses one operation and no other: order does
+ * pushes it again. An upsert the merge leaves as it was sent is recorded as a
+ * conflict instead. `reject` refuses one operation and no other: order does
  * not imply dependency. Its `kind` is `refused` unless the remote says
  * `invalid`. `retry` says nothing about the writes themselves and ends the
  * push. `fail` rejects every operation not yet answered, as `refused`; earlier
@@ -264,7 +266,8 @@ export type Answer<T> = {
  * `transient` is `retry`.
  *
  * `conflict` hands back the row the backend holds and keeps the write
- * pending, so it rebases through `merge` and goes again. `rejected` refuses
+ * pending, so it rebases through `merge` and goes again. A write the merge
+ * leaves as it was sent is recorded as a conflict instead. `rejected` refuses
  * this one write and no other, as `refused` unless its `kind` says `invalid`. `transient` says nothing about the write at
  * all — the batch stops there, and everything unanswered goes again later.
  */
@@ -309,7 +312,7 @@ export type StoreConfig<T, Q> = {
   /**
    * Merge a remote value into the local value in place. Return `true` when
    * merged; `false` records the corresponding conflict and keeps the remote
-   * value.
+   * value. Default: `Store.byMember({})`.
    */
   merge?: (change: Change<T>, remote: T) => boolean;
   expiry?: StoreExpiry;
@@ -461,6 +464,23 @@ export declare const Store: {
    * offline is treated as online.
    */
   online(): Signal<boolean>;
+  /**
+   * The three-way merge, member by member, and what `merge` defaults to.
+   *
+   * On an update, a member the person did not edit takes the remote value,
+   * and an edit stands while the remote did not change the same member. One
+   * member changed on both sides to different values makes the whole row a
+   * conflict. A clean row is replaced by the remote one; a pending create or
+   * remove stands.
+   *
+   * Only the members of the row itself are told apart: a nested object is one
+   * value, compared as JSON. A row edited in place is its own base, so it is
+   * a conflict: give `upsert` a copy.
+   *
+   * `ignore` names members the remote owns: they always take the remote value
+   * and never conflict.
+   */
+  byMember<T>(config: { ignore?: (keyof T & string)[] }): (change: Change<T>, remote: T) => boolean;
   /**
    * A store described by what its backend does when asked. Operations are
    * issued one at a time, each waiting for its outcome: that is what lets a

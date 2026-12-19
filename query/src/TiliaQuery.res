@@ -34,11 +34,11 @@ type op<'a> = TiliaQueryStore.op<'a> =
 
 @tag("rejection")
 type rejection<'a> = TiliaQueryStore.rejection<'a> =
-  | @as("createConflict") CreateConflict({edited: 'a})
+  | @as("createConflict") CreateConflict({edited: 'a, remote?: 'a})
   | @as("createFailed") CreateFailed({edited: 'a, message: string, kind: kind})
-  | @as("updateConflict") UpdateConflict({base: 'a, edited: 'a})
+  | @as("updateConflict") UpdateConflict({base: 'a, edited: 'a, remote?: 'a})
   | @as("updateFailed") UpdateFailed({base: 'a, edited: 'a, message: string, kind: kind})
-  | @as("removeConflict") RemoveConflict({base: 'a})
+  | @as("removeConflict") RemoveConflict({base: 'a, remote?: 'a})
   | @as("removeFailed") RemoveFailed({base: 'a, message: string, kind: kind})
 
 @tag("change")
@@ -184,6 +184,10 @@ module Store = {
   }
 
   let online = TiliaQueryStore.online
+
+  type byMember = TiliaQueryStore.byMember = {ignore?: array<string>}
+
+  let byMember = TiliaQueryStore.byMember
 
   let custom = ({remote, ?persist, ?lookup, ?merge, ?expiry}: channels<'query, 'a>) =>
     (schema, binding) =>

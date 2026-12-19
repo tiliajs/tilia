@@ -9,6 +9,7 @@ type rejectionRecord = {
   edited: string,
   message: string,
 }
+type conflictSide = {side: string, english: string, translation: string, seen: string}
 type mergeRecord = {
   context: string,
   id: string,
@@ -18,6 +19,12 @@ type mergeRecord = {
 }
 
 @scope("JSON") @val external parseRecord: string => queryRecord = "parse"
+let stripRemote: string => string = %raw(`
+function stripRemote(value) {
+  const entry = JSON.parse(value);
+  delete entry.rejection.remote;
+  return JSON.stringify(entry);
+}`)
 let stripKind: string => string = %raw(`
 function stripKind(value) {
   const entry = JSON.parse(value);
@@ -60,6 +67,7 @@ given1("an {string} training app", ({step}, status: string) => {
   // Two handles now: the query object, and whatever the store offers beside
   // it. Refs so "I restart the app" can rebuild both on the same stores.
   let indexed = ref(false)
+  let merging = ref(Recorded)
   let (cards_, store_) = make(
     ~dexme,
     ~live,
@@ -75,6 +83,7 @@ given1("an {string} training app", ({step}, status: string) => {
   let store = ref(store_)
   let view: ref<TiliaQuery.loadable<array<card>>> = ref(TiliaQuery.Loading)
   let single: ref<TiliaQuery.loadable<card>> = ref(TiliaQuery.Loading)
+  let painted: ref<array<string>> = ref([])
   let closeDeck: ref<unit => unit> = ref(() => ())
   // Which binding the "I should see" steps read: the deck list or the one card.
   let opened = ref(#deck)
@@ -127,7 +136,7 @@ given1("an {string} training app", ({step}, status: string) => {
 
   // A restart: the engine instance is torn down and rebuilt on the same
   // local and remote stores, like the app coming back after a reload.
-  step("I restart the app", () => {
+  let restart = () => {
     cards.contents.dispose()
     let (next, nextStore) = make(
       ~dexme,
@@ -136,6 +145,7 @@ given1("an {string} training app", ({step}, status: string) => {
       ~push,
       ~rules,
       ~merge,
+      ~merging=merging.contents,
       ~onError,
       papabase,
       () => now_.value,
@@ -145,6 +155,18 @@ given1("an {string} training app", ({step}, status: string) => {
     store := nextStore
     // Boot reloads the outbox from the kv, answering on the microtask queue.
     settled()
+  }
+
+  step("I restart the app", restart)
+
+  step("the app gives no merge", () => {
+    merging := Default
+    restart()
+  })
+
+  step("the app merges by member and ignores {string}", (member: string) => {
+    merging := Ignoring([member])
+    restart()
   })
 
   // Rule 17: the app comes back on a store whose replay is synchronous, so
@@ -216,7 +238,16 @@ given1("an {string} training app", ({step}, status: string) => {
   // query result changes, keeping `view` in sync.
   let openDeck = query => {
     opened := #deck
-    closeDeck := Tilia.observe(() => view := cards.contents.array(query))
+    closeDeck := Tilia.observe(() => {
+        view := cards.contents.array(query)
+        // Read inside the observer, like a view that renders each field.
+        switch view.contents {
+        | TiliaQuery.Loaded({data}) =>
+          painted :=
+            data->Array.map(card => `${card.id} ${card.english} ${card.translation} ${card.seen}`)
+        | _ => ()
+        }
+      })
   }
 
   // The same binding over `one`, which selects the first row of a query.
@@ -259,6 +290,12 @@ given1("an {string} training app", ({step}, status: string) => {
 
   // Stop observing, like a UI unmount: the query is no longer "seen".
   step("I close the deck", () => closeDeck.contents())
+
+  // What the last run of the observer read. `view` holds live rows, so it
+  // cannot tell a row that changed from a view that was told.
+  step("the screen should show {string}", (row: string) =>
+    expect(painted.contents).toContain(row)
+  )
 
   step("I should see loading", () =>
     switch opened.contents {
@@ -331,6 +368,14 @@ given1("an {string} training app", ({step}, status: string) => {
       DexmeIndex.parseCard(entry.value)
     )
 
+  // The entry as a version before remote snapshots wrote it.
+  step("the stored rejection for {string} has no remote", (id: string) => {
+    let key = DexmeKv.kvKey(~tag="rejection", ~key=id)
+    dexme.entries._select(entry => entry.key === key)->Array.forEach(entry =>
+      dexme.entries.put({key, value: stripRemote(entry.value)})->ignore
+    )
+  })
+
   // The entry as a version before kinds wrote it.
   step("the stored rejection for {string} has no kind", (id: string) => {
     let key = DexmeKv.kvKey(~tag="rejection", ~key=id)
@@ -388,6 +433,18 @@ given1("an {string} training app", ({step}, status: string) => {
 
   step("I upsert", (table: array<array<string>>) =>
     toRecords(table)->Array.forEach(card => store.contents.upsert(card))
+  )
+
+  // The row the list hands out, edited in place and then written.
+  step("I edit the english of {string} in place to {string}", (id: string, english: string) =>
+    switch view.contents {
+    | TiliaQuery.Loaded({data}) =>
+      let card =
+        data->Array.find(card => card.id === id)->Option.getOrThrow(~message=`no card "${id}"`)
+      card.english = english
+      store.contents.upsert(card)
+    | _ => throw(Invalid_argument("the deck is not loaded"))
+    }
   )
 
   step("I remove {string}", (id: string) => store.contents.remove(id))
@@ -467,6 +524,29 @@ given1("an {string} training app", ({step}, status: string) => {
         },
     )
     let expected: array<rejectionRecord> = toRecords(table)
+    expect(actual).toEqual(expected)
+  })
+
+  let sides = (id: string): array<(string, option<card>)> =>
+    switch findRejection(id) {
+    | TiliaQuery.CreateConflict({edited, ?remote}) => [("edited", Some(edited)), ("remote", remote)]
+    | TiliaQuery.UpdateConflict({base, edited, ?remote}) => [
+        ("base", Some(base)),
+        ("edited", Some(edited)),
+        ("remote", remote),
+      ]
+    | TiliaQuery.RemoveConflict({base, ?remote}) => [("base", Some(base)), ("remote", remote)]
+    | _ => throw(Invalid_argument(`the rejection for "${id}" is not a conflict`))
+    }
+
+  step("the conflict for {string} should hold", (id: string, table: array<array<string>>) => {
+    let actual: array<conflictSide> =
+      sides(id)->Array.filterMap(((side, card)) =>
+        card->Option.map(
+          ({english, translation, seen}): conflictSide => {side, english, translation, seen},
+        )
+      )
+    let expected: array<conflictSide> = toRecords(table)
     expect(actual).toEqual(expected)
   })
 

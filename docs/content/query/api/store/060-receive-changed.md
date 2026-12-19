@@ -14,7 +14,7 @@ label: store.receive.changed(values)
 
 `receive.changed` accepts authoritative facts from a subscription or other server push. Values join and leave matching in-memory queries and replace clean persisted copies.
 
-When a value has a pending local operation, the configured `merge` receives its [Change](api.html#change-type). Returning `true` rebases the pending edit after mutating the local value in place; returning `false` keeps remote truth, clears the operation, and records a conflict. Deliveries do not change query freshness.
+When a value has a pending local operation, `merge` ([Store.byMember](api.html#store-by-member) by default) receives its [Change](api.html#change-type). Returning `true` rebases the pending edit after mutating the local value in place; returning `false` keeps remote truth, clears the operation, and records a conflict. Deliveries do not change query freshness.
 
 ```typescript
 // Nora edits a card on her phone and the server tells every device. Clean

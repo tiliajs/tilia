@@ -107,6 +107,70 @@ let Outcome = {};
 
 let Removal = {};
 
+function byMember(param) {
+  let ignore = param.ignore;
+  let ignore$1 = ignore !== undefined ? ignore : [];
+  let same = (a, b, name) => TiliaQuerySchema.sortedStringify(a[name]) === TiliaQuerySchema.sortedStringify(b[name]);
+  let take = (mine, theirs, names) => {
+    names.forEach(name => {
+      if (same(mine, theirs, name)) {
+        return;
+      }
+      let value = theirs[name];
+      if (value == null) {
+        if (value !== null) {
+          return TiliaQuerySchema.Dict.$$delete(mine, name);
+        }
+        mine[name] = null;
+        return;
+      } else {
+        mine[name] = value;
+        return;
+      }
+    });
+  };
+  return (change, remote) => {
+    switch (change.change) {
+      case "clean" :
+        return false;
+      case "created" :
+        take(change.edited, remote, ignore$1);
+        return true;
+      case "updated" :
+        let edited = change.edited;
+        let base = change.base;
+        if (base === edited) {
+          return false;
+        }
+        let names = [
+          base,
+          edited,
+          remote
+        ].flatMap(prim => Object.keys(prim));
+        let untouched = name => {
+          if (ignore$1.includes(name)) {
+            return true;
+          } else {
+            return same(base, edited, name);
+          }
+        };
+        let conflict = names.some(name => {
+          if (!untouched(name) && !same(base, remote, name)) {
+            return !same(edited, remote, name);
+          } else {
+            return false;
+          }
+        });
+        if (!conflict) {
+          take(edited, remote, names.filter(untouched));
+        }
+        return !conflict;
+      case "removed" :
+        return true;
+    }
+  };
+}
+
 let listen = (function listen(fn) {
   if (typeof addEventListener !== "function") return false;
   addEventListener("online", fn);
@@ -210,6 +274,7 @@ function connect(param, binding) {
   let persist = param.persist;
   let remote = param.remote;
   let expiry = param.expiry;
+  let merge$1 = merge !== undefined ? merge : byMember({});
   let putRow = value => persist.set(rowTag, id(value), JSON.stringify(value));
   let dropRow = rid => persist.set(rowTag, rid, undefined);
   let decodeRows = values => Stdlib_Array.filterMap(values, value => {
@@ -434,7 +499,7 @@ function connect(param, binding) {
     joinRegistry(value);
     putRow(value);
   };
-  let conflict = change => {
+  let conflict = (change, remote) => {
     switch (change.change) {
       case "clean" :
         throw {
@@ -445,18 +510,21 @@ function connect(param, binding) {
       case "created" :
         return {
           rejection: "createConflict",
-          edited: change.edited
+          edited: change.edited,
+          remote: Primitive_option.some(remote)
         };
       case "updated" :
         return {
           rejection: "updateConflict",
           base: change.base,
-          edited: change.edited
+          edited: change.edited,
+          remote: Primitive_option.some(remote)
         };
       case "removed" :
         return {
           rejection: "removeConflict",
-          base: change.base
+          base: change.base,
+          remote: Primitive_option.some(remote)
         };
     }
   };
@@ -493,14 +561,11 @@ function connect(param, binding) {
     }
   };
   let merged = (change, remoteValue) => {
-    if (merge === undefined) {
-      return false;
-    }
     let accepted = {
       contents: false
     };
     Tilia.batch(() => {
-      accepted.contents = merge(change, remoteValue);
+      accepted.contents = merge$1(change, remoteValue);
     });
     return accepted.contents;
   };
@@ -568,7 +633,7 @@ function connect(param, binding) {
           return match[1];
         }
         confirmed(entry);
-        addRejection(entry.seq, conflict(change));
+        addRejection(entry.seq, conflict(change, remoteValue));
         return remoteValue;
       }
       confirmed(entry);
@@ -599,6 +664,25 @@ function connect(param, binding) {
     batch.forEach(entry => {
       entry.flight = true;
     });
+    let ops = batch.map(param => {
+      let op = param.op;
+      if (op.op === "upsert") {
+        return {
+          op: "upsert",
+          value: snapshot(op.value)
+        };
+      } else {
+        return op;
+      }
+    });
+    let resent = (entry, edited) => {
+      let match = ops[batch.indexOf(entry)];
+      if ((match == null) || match.op !== "upsert") {
+        return false;
+      } else {
+        return TiliaQuerySchema.sortedStringify(match.value) === TiliaQuerySchema.sortedStringify(edited);
+      }
+    };
     let settled = {
       contents: false
     };
@@ -659,7 +743,7 @@ function connect(param, binding) {
         return addRejection(entry.seq, failed(change, message, kind));
       }
     };
-    remote.push(batch.map(entry => entry.op), {
+    remote.push(ops, {
       set: value => {
         if (settled.contents) {
           return;
@@ -692,7 +776,24 @@ function connect(param, binding) {
         answered.push(entry);
         let change = entry.change;
         if (change !== undefined) {
+          let rebased = false;
           if (merged(change, value)) {
+            let tmp;
+            switch (change.change) {
+              case "created" :
+                tmp = !resent(entry, change.edited);
+                break;
+              case "updated" :
+                tmp = !resent(entry, change.edited);
+                break;
+              case "clean" :
+              case "removed" :
+                tmp = true;
+                break;
+            }
+            rebased = tmp;
+          }
+          if (rebased) {
             let match;
             switch (change.change) {
               case "clean" :
@@ -751,7 +852,7 @@ function connect(param, binding) {
             return place(match[1]);
           }
           confirmed(entry);
-          addRejection(entry.seq, conflict(change));
+          addRejection(entry.seq, conflict(change, value));
           return place(value);
         }
         confirmed(entry);
@@ -824,7 +925,8 @@ function connect(param, binding) {
     pushPending();
   };
   let upsert = value => {
-    let vid = id(value);
+    let value$1 = Tilia.tilia(value);
+    let vid = id(value$1);
     dropRejection(vid);
     let match = pending(vid);
     let change;
@@ -836,13 +938,13 @@ function connect(param, binding) {
             change = {
               change: "updated",
               base: match$1.value,
-              edited: value
+              edited: value$1
             };
             break;
           case "created" :
             change = {
               change: "created",
-              edited: value
+              edited: value$1
             };
             break;
           case "updated" :
@@ -850,14 +952,14 @@ function connect(param, binding) {
             change = {
               change: "updated",
               base: match$1.base,
-              edited: value
+              edited: value$1
             };
             break;
         }
       } else {
         change = {
           change: "created",
-          edited: value
+          edited: value$1
         };
       }
     } else {
@@ -865,14 +967,14 @@ function connect(param, binding) {
       change = base !== undefined ? ({
           change: "updated",
           base: Primitive_option.valFromOption(base),
-          edited: value
+          edited: value$1
         }) : ({
           change: "created",
-          edited: value
+          edited: value$1
         });
     }
-    binding.place(value);
-    if (!joinRegistry(value)) {
+    binding.place(value$1);
+    if (!joinRegistry(value$1)) {
       let record = {
         key: syntheticPrefix + vid,
         query: undefined,
@@ -882,10 +984,10 @@ function connect(param, binding) {
       registry[record.key] = record;
       persistRecord(record);
     }
-    putRow(value);
+    putRow(value$1);
     enqueue(change, {
       op: "upsert",
-      value: value
+      value: value$1
     });
   };
   let remove = rid => {
@@ -995,6 +1097,27 @@ function connect(param, binding) {
       let entry = parseOp(value);
       if (entry == null) {
         return;
+      }
+      let match = entry.change;
+      if (match !== undefined) {
+        switch (match.change) {
+          case "created" :
+            entry.change = {
+              change: "created",
+              edited: Tilia.tilia(match.edited)
+            };
+            break;
+          case "updated" :
+            entry.change = {
+              change: "updated",
+              base: match.base,
+              edited: Tilia.tilia(match.edited)
+            };
+            break;
+          case "clean" :
+          case "removed" :
+            break;
+        }
       }
       outbox.push(entry);
       nextSeq.contents = Math.max(nextSeq.contents, entry.seq + 1.0);
@@ -1253,6 +1376,7 @@ export {
   parseRecord,
   Outcome,
   Removal,
+  byMember,
   online,
   asRemote,
   connect,

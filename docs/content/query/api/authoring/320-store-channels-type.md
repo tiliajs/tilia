@@ -31,7 +31,7 @@ label: StoreChannels
 - `remote` supplies low-level fetch and push channels.
 - `persist` is the string keyspace; omission uses [Store.memory](api.html#store-memory).
 - `lookup` may answer an unregistered query from a custom index as `partial` or certified `local`.
-- `merge` reconciles remote values with local state in place and returns whether it succeeded.
+- `merge` reconciles remote values with local state in place and returns whether it succeeded. It defaults to [Store.byMember](api.html#store-by-member).
 - `expiry` controls how long unheld query records remain in local retention.
 
 ```typescript

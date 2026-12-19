@@ -33,8 +33,9 @@ label: WriteChannel
 - `set(value)` confirms one upsert with its authoritative value.
 - `removed(id)` confirms one remove.
 - `conflict(value)` supplies the server row. If `merge` accepts it, the
-  operation is rebased and stays pending; otherwise remote truth is placed,
-  the operation leaves the outbox, and a conflict rejection is recorded.
+  operation is rebased and stays pending. If `merge` declines, or leaves an
+  upsert as it was sent, remote truth is placed, the operation leaves the
+  outbox, and a conflict rejection is recorded.
 - `reject(id, message, kind?)` definitively refuses one operation. `kind` is
   `"refused"` (the default) when the rules say no, or `"invalid"` when the
   client sent something wrong; see [Rejection](api.html#rejection-type).

@@ -26,11 +26,11 @@ type change<'a> =
 
 @tag("rejection")
 type rejection<'a> =
-  | @as("createConflict") CreateConflict({edited: 'a})
+  | @as("createConflict") CreateConflict({edited: 'a, remote?: 'a})
   | @as("createFailed") CreateFailed({edited: 'a, message: string, kind: kind})
-  | @as("updateConflict") UpdateConflict({base: 'a, edited: 'a})
+  | @as("updateConflict") UpdateConflict({base: 'a, edited: 'a, remote?: 'a})
   | @as("updateFailed") UpdateFailed({base: 'a, edited: 'a, message: string, kind: kind})
-  | @as("removeConflict") RemoveConflict({base: 'a})
+  | @as("removeConflict") RemoveConflict({base: 'a, remote?: 'a})
   | @as("removeFailed") RemoveFailed({base: 'a, message: string, kind: kind})
 
 type status<'a> = {
@@ -240,7 +240,8 @@ type answer<'a> = {
  * `Transient` is `retry`.
  *
  * `Conflict` hands back the row the backend holds and keeps the write
- * pending, so it rebases through `merge` and goes again. `Rejected` refuses
+ * pending, so it rebases through `merge` and goes again. A write the merge
+ * leaves as it was sent is recorded as a conflict instead. `Rejected` refuses
  * this one write and no other, as `Refused` unless its `kind` says `Invalid`.
  * `Transient` says nothing about the write at
  * all — the batch stops there, and everything unanswered goes again later.
@@ -266,6 +267,63 @@ module Removal = {
     | @as("removed") Removed
     | @as("rejected") Rejected({message: string, kind?: kind})
     | @as("transient") Transient
+}
+
+/** What `byMember` leaves to the remote. */
+type byMember = {ignore?: array<string>}
+
+external members: 'a => dict<JSON.t> = "%identity"
+
+/**
+ * The three-way merge, member by member, and what `merge` defaults to. A
+ * member the person did not edit takes the remote value; an edit stands while
+ * the remote did not change the same member.
+ */
+let byMember = ({?ignore}: byMember) => {
+  let ignore = switch ignore {
+  | Some(ignore) => ignore
+  | None => []
+  }
+  let same = (a, b, name) =>
+    sortedStringify(a->Dict.get(name)) === sortedStringify(b->Dict.get(name))
+  let take = (mine, theirs, names) =>
+    names->Array.forEach(name =>
+      if !same(mine, theirs, name) {
+        switch theirs->Dict.get(name) {
+        | Value(value) => mine->Dict.set(name, value)
+        | Null => mine->Dict.set(name, JSON.Null)
+        | Undefined => mine->Dict.delete(name)
+        }
+      }
+    )
+  (~change: change<'a>, ~remote: 'a) => {
+    let theirs = members(remote)
+    switch change {
+    | Clean(_) => false
+    | Removed(_) => true
+    | Created({edited}) =>
+      take(members(edited), theirs, ignore)
+      true
+    // Edited in place: what the row was is gone, and every member would pass
+    // for one the person left alone.
+    | Updated({base, edited}) if base === edited => false
+    | Updated({base, edited}) =>
+      let base = members(base)
+      let mine = members(edited)
+      let names = [base, mine, theirs]->Array.flatMap(Dict.keys)
+      let untouched = name => ignore->Array.includes(name) || same(base, mine, name)
+      // Every member is checked before one is written: a merge that declines
+      // must leave the edit as the person made it.
+      let conflict =
+        names->Array.some(name =>
+          !untouched(name) && !same(base, theirs, name) && !same(mine, theirs, name)
+        )
+      if !conflict {
+        take(mine, theirs, names->Array.filter(untouched))
+      }
+      !conflict
+    }
+  }
 }
 
 /** Configuration for `connect`. */
@@ -399,6 +457,10 @@ let connect = (
   binding: binding<'a>,
 ) => {
   let {id, matches, key, now, _} = schema
+  let merge = switch merge {
+  | Some(merge) => merge
+  | None => byMember({})
+  }
 
   // Rows live in the keyspace beside the bookkeeping. Nothing is optional
   // here any more: a store with no persistence configured has a keyspace
@@ -622,11 +684,11 @@ let connect = (
     putRow(value)
   }
 
-  let conflict = change =>
+  let conflict = (change, remote) =>
     switch change {
-    | Created({edited}) => CreateConflict({edited: edited})
-    | Updated({base, edited}) => UpdateConflict({base, edited})
-    | Removed({base}) => RemoveConflict({base: base})
+    | Created({edited}) => CreateConflict({edited, remote})
+    | Updated({base, edited}) => UpdateConflict({base, edited, remote})
+    | Removed({base}) => RemoveConflict({base, remote})
     | Clean(_) => throw(Invalid_argument("clean values cannot conflict"))
     }
 
@@ -638,14 +700,11 @@ let connect = (
     | Clean(_) => throw(Invalid_argument("clean values cannot fail"))
     }
 
-  let merged = (change, remoteValue) =>
-    switch merge {
-    | None => false
-    | Some(merge) =>
-      let accepted = ref(false)
-      Tilia.batch(() => accepted := merge(~change, ~remote=remoteValue))
-      accepted.contents
-    }
+  let merged = (change, remoteValue) => {
+    let accepted = ref(false)
+    Tilia.batch(() => accepted := merge(~change, ~remote=remoteValue))
+    accepted.contents
+  }
 
   let reconcile = remoteValue => {
     let rid = id(remoteValue)
@@ -672,7 +731,7 @@ let connect = (
           value
         } else {
           confirmed(entry)
-          addRejection(~seq=entry.seq, conflict(change))
+          addRejection(~seq=entry.seq, conflict(change, remoteValue))
           remoteValue
         }
       }
@@ -690,6 +749,19 @@ let connect = (
       let batch = outbox->Array.filter(entry => !entry.flight)
       if batch->Array.length > 0 {
         batch->Array.forEach(entry => entry.flight = true)
+        // Copies: a merge can rebase a write while its push is out, and the
+        // answer is about what was sent.
+        let ops = batch->Array.map(({op}) =>
+          switch op {
+          | Upsert({value}) => Upsert({value: snapshot(value)})
+          | Remove(_) => op
+          }
+        )
+        let resent = (entry, edited) =>
+          switch ops->Arr.at(batch->Array.indexOf(entry)) {
+          | Value(Upsert({value})) => sortedStringify(value) === sortedStringify(edited)
+          | Value(Remove(_)) | Null | Undefined => false
+          }
         let settled = ref(false)
         // `set`, `removed`, `conflict` and `reject` answer one operation.
         // `retry` and `fail` apply to every operation in the push that has
@@ -736,7 +808,7 @@ let connect = (
         }
 
         remote.push(
-          batch->Array.map(entry => entry.op),
+          ops,
           {
             set: value => {
               if !settled.contents {
@@ -770,7 +842,15 @@ let connect = (
                     confirmed(entry)
                     place(value)
                   | Some(change) =>
-                    if merged(change, value) {
+                    // A merge that changes nothing would send the refused
+                    // write again at each heartbeat, for the same answer.
+                    let rebased =
+                      merged(change, value) &&
+                      switch change {
+                      | Created({edited}) | Updated({edited}) => !resent(entry, edited)
+                      | Removed(_) | Clean(_) => true
+                      }
+                    if rebased {
                       let (next, edited) = switch change {
                       | Created({edited})
                       | Updated({edited}) => (Updated({base: value, edited}), edited)
@@ -791,7 +871,7 @@ let connect = (
                       place(edited)
                     } else {
                       confirmed(entry)
-                      addRejection(~seq=entry.seq, conflict(change))
+                      addRejection(~seq=entry.seq, conflict(change, value))
                       place(value)
                     }
                   }
@@ -860,6 +940,9 @@ let connect = (
 
   // Join or un-join optimistic upserts on every in-memory query.
   let upsert = value => {
+    // The outbox holds the row the engine shows, not the object it was made
+    // from: a merge writes to it, and a view has to be told.
+    let value = Tilia.tilia(value)
     let vid = id(value)
     // A new write on an id speaks for it: whatever was refused is history.
     dropRejection(vid)->ignore
@@ -963,6 +1046,14 @@ let connect = (
     values->Array.forEach(value =>
       switch parseOp(value) {
       | Value(entry) =>
+        // As in `upsert`: a view has to see what a merge writes.
+        switch entry.change {
+        | Some(Created({edited})) =>
+          entry.change = Some(Created({edited: Tilia.tilia(edited)}))
+        | Some(Updated({base, edited})) =>
+          entry.change = Some(Updated({base, edited: Tilia.tilia(edited)}))
+        | _ => ()
+        }
         outbox->Array.push(entry)
         nextSeq := Math.max(nextSeq.contents, entry.seq +. 1.0)
       | Null | Undefined => ()

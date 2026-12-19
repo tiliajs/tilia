@@ -96,6 +96,7 @@ let Store = {
   Outcome: undefined,
   Removal: undefined,
   online: TiliaQueryStore.online,
+  byMember: TiliaQueryStore.byMember,
   make: make,
   custom: custom
 };

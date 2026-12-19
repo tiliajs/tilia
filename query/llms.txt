@@ -108,17 +108,25 @@ ordered op. Persisted ops replay at boot and reconnect.
 - upsert `{outcome:"saved", value}` confirms
 - remove `"removed"` confirms
 - `{outcome:"conflict", value}` rebases through `merge`; successful merge
-  stays pending for the next tick, declined merge records conflict
+  stays pending for the next tick; a declined merge, or one that leaves the
+  upsert as it was sent, records conflict
 - `{outcome:"rejected", message, kind?}` rejects only that op and continues;
   kind "refused" (default: rules say no) | "invalid" (client fault)
 - `"transient"` stops; current and later ops stay pending
 
 `merge(change, remote)` mutates the local object in place and returns boolean.
+Default: `Store.byMember({})`, a three-way merge of top-level members. Unedited
+member = remote value; edit stands if remote = base; both changed to different
+values = whole row conflicts. Clean = remote row; pending create/remove stand.
+`Store.byMember({ignore: ["version"]})`: ignored members always take the remote
+value. A member missing from the upserted row counts as removed. Upsert a copy,
+never a row edited in place: its base is lost, so it conflicts.
 Change tags: clean `{value}`, created `{edited}`, updated `{base,edited}`,
 removed `{base}`.
 
 Rejection tags: createConflict, createFailed, updateConflict, updateFailed,
-removeConflict, removeFailed. Failed tags carry `message` and `kind`
+removeConflict, removeFailed. Conflict tags carry optional `remote` (absent when
+the remote deleted the row, or stored before 0.3.0). Failed tags carry `message` and `kind`
 ("refused" | "invalid"; batch `fail` gives "refused"; a record stored without
 kind restores as "refused"). They are deep JSON snapshots, not ops or
 overlays, persisted until retry/discard and restored at boot. Remote/base truth is already visible. `status.rejected` is in
@@ -165,7 +173,8 @@ Remote write channel:
 
 - `set(value)`, `removed(id)`: confirm one op
 - `conflict(value)`: answer one op; an accepted merge keeps it pending,
-  while a declined or missing merge records a conflict and clears it
+  while a declined merge, or one that does not change the upsert, records a
+  conflict and clears it
 - `reject(id,message)`: reject one op
 - `retry()`: terminal; unanswered ops stay pending
 - `fail(message)`: terminal; reject all unanswered ops

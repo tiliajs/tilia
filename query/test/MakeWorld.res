@@ -458,6 +458,10 @@ module Merge = {
   }
 }
 
+/** Which merge the app gives its store: the recorded one, none, or the
+ store's own with members the remote owns. */
+type merging = Recorded | Default | Ignoring(array<string>)
+
 let sortBySeen = (a: card, b: card) =>
   if a.seen < b.seen {
     -1.0
@@ -641,6 +645,7 @@ let make = (
   ~push: option<Push.t>=?,
   ~rules: option<Rules.t>=?,
   ~merge: Merge.t=Merge.make(),
+  ~merging: merging=Recorded,
   ~onError: option<(~query: query, ~message: string) => unit>=?,
   papabase: Papabase.t,
   now: unit => float,
@@ -660,7 +665,11 @@ let make = (
   | None => remote
   }
   let sort = _query => array => array->Array.toSorted(sortBySeen)
-  let mergeValues = (~change, ~remote) => Merge.run(merge, ~change, ~remote)
+  let merge = switch merging {
+  | Recorded => Some((~change, ~remote) => Merge.run(merge, ~change, ~remote))
+  | Default => None
+  | Ignoring(ignore) => Some(TiliaQuery.Store.byMember({ignore: ignore}))
+  }
   let persist = dexme->Option.map(DexmeKv.make)
   let lookup = switch (indexed, dexme) {
   | (true, Some(dexme)) => Some((query, channel) => DexmeIndex.make(dexme, query, channel))
@@ -672,6 +681,6 @@ let make = (
     sort,
     now,
     ?onError,
-    store: TiliaQuery.Store.custom({remote, ?persist, ?lookup, merge: mergeValues}),
+    store: TiliaQuery.Store.custom({remote, ?persist, ?lookup, ?merge}),
   })
 }

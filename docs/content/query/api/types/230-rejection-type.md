@@ -9,22 +9,22 @@ summary: Preserve context for a reverted optimistic operation.
 tags: []
 signature.ts: |-
   type Rejection<T> =
-    | { rejection: "createConflict", edited: T }
+    | { rejection: "createConflict", edited: T, remote?: T }
     | { rejection: "createFailed", edited: T, message: string, kind: RejectionKind }
-    | { rejection: "updateConflict", base: T, edited: T }
+    | { rejection: "updateConflict", base: T, edited: T, remote?: T }
     | { rejection: "updateFailed", base: T, edited: T, message: string, kind: RejectionKind }
-    | { rejection: "removeConflict", base: T }
+    | { rejection: "removeConflict", base: T, remote?: T }
     | { rejection: "removeFailed", base: T, message: string, kind: RejectionKind }
 
   type RejectionKind = "refused" | "invalid"
 signature.res: |-
   @tag("rejection")
   type rejection<'a> =
-    | @as("createConflict") CreateConflict({edited: 'a})
+    | @as("createConflict") CreateConflict({edited: 'a, remote?: 'a})
     | @as("createFailed") CreateFailed({edited: 'a, message: string, kind: kind})
-    | @as("updateConflict") UpdateConflict({base: 'a, edited: 'a})
+    | @as("updateConflict") UpdateConflict({base: 'a, edited: 'a, remote?: 'a})
     | @as("updateFailed") UpdateFailed({base: 'a, edited: 'a, message: string, kind: kind})
-    | @as("removeConflict") RemoveConflict({base: 'a})
+    | @as("removeConflict") RemoveConflict({base: 'a, remote?: 'a})
     | @as("removeFailed") RemoveFailed({base: 'a, message: string, kind: kind})
 
   type kind =
@@ -40,7 +40,7 @@ label: Rejection
 
 A rejection stored by 0.1, before kinds existed, is restored as `refused`.
 
-`edited` is the latest local edit. `base` is the value it started from, or the removed value. These fields are JSON-copied snapshots; the current remote value already stands in the store.
+`edited` is the latest local edit. `base` is the value it started from, or the removed value. `remote` is the row a conflict met, so a screen can show the three versions. It is absent when the remote deleted the row, and on a record stored before 0.3. These fields are JSON-copied snapshots; the current remote value already stands in the store.
 
 At most one rejection exists per id. A later write clears it. [retry](api.html#retry) queues its work again; [discard](api.html#discard) drops only the record.
 

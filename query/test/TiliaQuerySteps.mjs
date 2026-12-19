@@ -5,10 +5,17 @@ import * as Vitest from "vitest";
 import * as MakeWorld from "./MakeWorld.mjs";
 import * as TiliaQuery from "../src/TiliaQuery.mjs";
 import * as Stdlib_Dict from "@rescript/runtime/lib/es6/Stdlib_Dict.js";
+import * as Stdlib_Array from "@rescript/runtime/lib/es6/Stdlib_Array.js";
 import * as Vitest$1 from "@epure/vitest";
 import * as Stdlib_Option from "@rescript/runtime/lib/es6/Stdlib_Option.js";
 import * as Primitive_object from "@rescript/runtime/lib/es6/Primitive_object.js";
 import * as Primitive_option from "@rescript/runtime/lib/es6/Primitive_option.js";
+
+let stripRemote = (function stripRemote(value) {
+  const entry = JSON.parse(value);
+  delete entry.rejection.remote;
+  return JSON.stringify(entry);
+});
 
 let stripKind = (function stripKind(value) {
   const entry = JSON.parse(value);
@@ -53,7 +60,10 @@ Vitest$1.Given("an {string} training app", (param, status) => {
   let indexed = {
     contents: false
   };
-  let match$2 = MakeWorld.make(dexme, undefined, live, push, rules, merge, onError, papabase, () => now_.value, online_);
+  let merging = {
+    contents: "Recorded"
+  };
+  let match$2 = MakeWorld.make(dexme, undefined, live, push, rules, merge, undefined, onError, papabase, () => now_.value, online_);
   let cards = {
     contents: match$2[0]
   };
@@ -65,6 +75,9 @@ Vitest$1.Given("an {string} training app", (param, status) => {
   };
   let single = {
     contents: "loading"
+  };
+  let painted = {
+    contents: []
   };
   let closeDeck = {
     contents: () => {}
@@ -110,19 +123,31 @@ Vitest$1.Given("an {string} training app", (param, status) => {
     cards.contents.tick();
     return settled();
   });
-  step("I restart the app", () => {
+  let restart = () => {
     cards.contents.dispose();
-    let match = MakeWorld.make(dexme, indexed.contents, live, push, rules, merge, onError, papabase, () => now_.value, online_);
+    let match = MakeWorld.make(dexme, indexed.contents, live, push, rules, merge, merging.contents, onError, papabase, () => now_.value, online_);
     cards.contents = match[0];
     store.contents = match[1];
     return settled();
+  };
+  step("I restart the app", restart);
+  step("the app gives no merge", () => {
+    merging.contents = "Default";
+    return restart();
+  });
+  step("the app merges by member and ignores {string}", member => {
+    merging.contents = {
+      TAG: "Ignoring",
+      _0: [member]
+    };
+    return restart();
   });
   step("the store replays its outbox during construction", table => {
     cards.contents.dispose();
     cards.contents = MakeWorld.makeSync(Vitest$1.toRecords(table), () => now_.value, online_);
   });
   step("deck {string} is in local db", deck => {
-    let match = MakeWorld.make(dexme, undefined, undefined, undefined, undefined, undefined, undefined, papabase, () => now_.value, online_);
+    let match = MakeWorld.make(dexme, undefined, undefined, undefined, undefined, undefined, undefined, undefined, papabase, () => now_.value, online_);
     let app = match[0];
     let close = Tilia.observe(() => {
       app.array(query(undefined, deck));
@@ -178,6 +203,13 @@ Vitest$1.Given("an {string} training app", (param, status) => {
     opened.contents = "deck";
     closeDeck.contents = Tilia.observe(() => {
       view.contents = cards.contents.array(query);
+      let match = view.contents;
+      if (typeof match !== "object" || match.state !== "loaded") {
+        return;
+      } else {
+        painted.contents = match.data.map(card => card.id + ` ` + card.english + ` ` + card.translation + ` ` + card.seen);
+        return;
+      }
     });
   };
   let openOne = query => {
@@ -217,6 +249,7 @@ Vitest$1.Given("an {string} training app", (param, status) => {
     return settled();
   });
   step("I close the deck", () => closeDeck.contents());
+  step("the screen should show {string}", row => Vitest.expect(painted.contents).toContain(row));
   step("I should see loading", () => {
     let match = opened.contents;
     if (match === "one") {
@@ -324,6 +357,15 @@ Vitest$1.Given("an {string} training app", (param, status) => {
   });
   let rowPrefix = MakeWorld.DexmeKv.prefix(TiliaQuery.Store.rowTag);
   let storedRows = () => dexme.entries._select(entry => entry.key.startsWith(rowPrefix)).map(entry => JSON.parse(entry.value));
+  step("the stored rejection for {string} has no remote", id => {
+    let key = MakeWorld.DexmeKv.kvKey("rejection", id);
+    dexme.entries._select(entry => entry.key === key).forEach(entry => {
+      dexme.entries.put({
+        key: key,
+        value: stripRemote(entry.value)
+      });
+    });
+  });
   step("the stored rejection for {string} has no kind", id => {
     let key = MakeWorld.DexmeKv.kvKey("rejection", id);
     dexme.entries._select(entry => entry.key === key).forEach(entry => {
@@ -341,7 +383,7 @@ Vitest$1.Given("an {string} training app", (param, status) => {
   });
   step("the app has no persistence", () => {
     cards.contents.dispose();
-    let match = MakeWorld.make(undefined, undefined, live, push, rules, merge, onError, papabase, () => now_.value, online_);
+    let match = MakeWorld.make(undefined, undefined, live, push, rules, merge, undefined, onError, papabase, () => now_.value, online_);
     cards.contents = match[0];
     store.contents = match[1];
   });
@@ -367,6 +409,26 @@ Vitest$1.Given("an {string} training app", (param, status) => {
   step("onError should have received nothing", () => Vitest.expect(errors.contents.length).toBe(0));
   step("I upsert", table => {
     Vitest$1.toRecords(table).forEach(card => store.contents.upsert(card));
+  });
+  step("I edit the english of {string} in place to {string}", (id, english) => {
+    let match = view.contents;
+    if (typeof match !== "object") {
+      throw {
+        RE_EXN_ID: "Invalid_argument",
+        _1: "the deck is not loaded",
+        Error: new Error()
+      };
+    }
+    if (match.state === "loaded") {
+      let card = Stdlib_Option.getOrThrow(match.data.find(card => card.id === id), `no card "` + id + `"`);
+      card.english = english;
+      return store.contents.upsert(card);
+    }
+    throw {
+      RE_EXN_ID: "Invalid_argument",
+      _1: "the deck is not loaded",
+      Error: new Error()
+    };
   });
   step("I remove {string}", id => store.contents.remove(id));
   step("status should have {number} pending", count => Vitest.expect(store.contents.status.pending).toBe(count | 0));
@@ -443,6 +505,71 @@ Vitest$1.Given("an {string} training app", (param, status) => {
             message: rejection.message
           };
       }
+    });
+    Vitest.expect(actual).toEqual(Vitest$1.toRecords(table));
+  });
+  let sides = id => {
+    let match = findRejection(id);
+    switch (match.rejection) {
+      case "createConflict" :
+        return [
+          [
+            "edited",
+            match.edited
+          ],
+          [
+            "remote",
+            match.remote
+          ]
+        ];
+      case "updateConflict" :
+        return [
+          [
+            "base",
+            match.base
+          ],
+          [
+            "edited",
+            match.edited
+          ],
+          [
+            "remote",
+            match.remote
+          ]
+        ];
+      case "removeConflict" :
+        return [
+          [
+            "base",
+            match.base
+          ],
+          [
+            "remote",
+            match.remote
+          ]
+        ];
+      default:
+        throw {
+          RE_EXN_ID: "Invalid_argument",
+          _1: `the rejection for "` + id + `" is not a conflict`,
+          Error: new Error()
+        };
+    }
+  };
+  step("the conflict for {string} should hold", (id, table) => {
+    let actual = Stdlib_Array.filterMap(sides(id), param => {
+      let side = param[0];
+      return Stdlib_Option.map(param[1], param => {
+        let english = param.english;
+        let translation = param.translation;
+        let seen = param.seen;
+        return {
+          side: side,
+          english: english,
+          translation: translation,
+          seen: seen
+        };
+      });
     });
     Vitest.expect(actual).toEqual(Vitest$1.toRecords(table));
   });
@@ -584,6 +711,7 @@ Vitest$1.Given("an {string} training app", (param, status) => {
 });
 
 export {
+  stripRemote,
   stripKind,
   numericVersion,
 }

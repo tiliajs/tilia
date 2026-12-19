@@ -26,8 +26,9 @@ label: Outcome
 
 - `saved` / `Saved` confirms the operation with the authoritative value.
 - `conflict` / `Conflict` supplies the backend value. An accepted `merge`
-  rebases the operation and keeps it pending; a declined or missing merge
-  places remote truth and records a conflict rejection.
+  rebases the operation and keeps it pending. A declined merge, or one that
+  leaves the write as it was sent, places remote truth and records a conflict
+  rejection.
 - `rejected` / `Rejected` definitively refuses only this operation and records the message. Its `kind` is `"refused"` unless it says `"invalid"`; see [Rejection](api.html#rejection-type).
 - `transient` / `Transient` says nothing about the write. Processing stops and this and later operations retry.
 

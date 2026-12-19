@@ -40,7 +40,7 @@ label: StoreConfig
 - `online` defaults to [Store.online](api.html#store-online).
 - `persist` defaults to an in-memory [Kv](api.html#kv-type).
 - `lookup` may answer an unregistered query as `partial` or, when it can certify completeness, `local`. Without it, the store scans its rows and can only answer `partial`.
-- `merge` reconciles a [Change](api.html#change-type) with remote truth in place.
+- `merge` reconciles a [Change](api.html#change-type) with remote truth in place. It defaults to [Store.byMember](api.html#store-by-member).
 - `expiry` controls how long unheld query records remain in local retention.
 
 ```typescript

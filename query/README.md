@@ -186,8 +186,8 @@ in-memory query through `matches`, and append to the outbox. While online,
 - `"removed"` confirms a remove.
 - `{ outcome: "conflict", value }` supplies the backend's current row. The
   store rebases through `merge` and leaves the operation pending for another
-  heartbeat; if it cannot merge, remote truth wins and a rejection is
-  recorded.
+  heartbeat; if it cannot merge, or the merge leaves the write as it was sent,
+  remote truth wins and a rejection is recorded.
 - `{ outcome: "rejected", message, kind? }` definitively refuses that one
   operation. `kind` is `"refused"` (the default) when the rules say no, or
   `"invalid"` when the client sent something wrong.
@@ -198,6 +198,22 @@ in-memory query through `matches`, and append to the outbox. While online,
 Backends must preserve client ids. Confirmations and conflicts are matched to
 upserts by `id(value)`.
 
+A remote row can also meet a pending write on a refresh or a delivery. By
+default the store merges member by member: a member you did not edit takes the
+remote value, and your edit stands while the remote did not change the same
+member. One member changed on both sides makes the row a conflict. List the
+members your backend computes, so that they never conflict:
+
+```typescript
+Store.make({
+  // ...
+  merge: Store.byMember({ ignore: ["version"] }),
+});
+```
+
+Give `upsert` a copy (`{ ...todo, done: true }`). A row edited in place has
+lost the version it started from, so it can only conflict.
+
 `status` is reactive:
 
 ```typescript
@@ -205,7 +221,9 @@ store.status.pending;  // operations still in the outbox
 store.status.rejected; // refused conflict/failure snapshots
 ```
 
-Remote truth is already visible when a rejection is presented. A rejection
+Remote truth is already visible when a rejection is presented. A conflict
+holds the `base`, `edited` and `remote` rows, so a screen can show each side;
+`remote` is absent when the backend deleted the row. A rejection
 is history, not an active overlay. Resolve each exact record by retrying its
 saved local work or discarding it:
 
