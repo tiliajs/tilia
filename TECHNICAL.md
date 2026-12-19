@@ -13,6 +13,8 @@ This summarizes the observer state used by `tilia/src/Tilia.res` and relied on b
 | `root` | `root` | Scheduler root shared by a reactive forest. |
 | `notify` | `unit => unit` | Callback invoked when a dependency changes. |
 | `observing` | `array<watchers>` | Watcher nodes captured during a tracked read. |
+| `queue` | `array<observer>` | Where it waits for the next flush: `root.expired`, or `root.stale` for a computed value. |
+| `waiting` | `bool` | In the queue. `_clear` sets it to false, so the flush skips the observer. |
 
 `watchers`
 
@@ -29,7 +31,8 @@ This summarizes the observer state used by `tilia/src/Tilia.res` and relied on b
 | Field | Type | Purpose |
 |---|---|---|
 | `observer` | `nullable<observer>` | Current tracking context. |
-| `expired` | `Set.t<observer>` | Observers waiting to notify. |
+| `expired` | `array<observer>` | Observers waiting to notify. |
+| `stale` | `array<observer>` | Computed values waiting to rebuild. They rebuild before the next observer runs. |
 | `lock` | `bool` | Defers flush while batching. |
 
 `meta`

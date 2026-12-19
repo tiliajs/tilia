@@ -69,15 +69,15 @@ function readonly(o, k) {
   }
 }
 
+let take = (queue => queue.splice(0));
+
+let filled = (queue => queue?.length > 0);
+
 let setError = (function (root, e) {
-  if (typeof e === "object" && e !== null) {
-    if (e.stack) {
-      console.error(cleanTrace(e.stack));
-    } else {
-      console.error(e);
-    }
-    root.error = e;
-  }
+  // The flush throws the first error.
+  root.error ??= e;
+  // A console that throws must not stop the flush.
+  try { console.error(e?.stack ? cleanTrace(e.stack) : e) } catch {}
 });
 
 function observeKey(observed, key, computes) {
@@ -97,14 +97,44 @@ function observeKey(observed, key, computes) {
   return w$1;
 }
 
-function flush(root) {
-  if (root.expired.size > 0) {
-    while (root.expired.size > 0) {
-      let expired = root.expired;
-      root.expired = new Set();
-      expired.forEach(observer => observer.notify());
-    };
+function run(observer) {
+  if (!observer.waiting) {
+    return;
   }
+  observer.waiting = false;
+  try {
+    return observer.notify();
+  } catch (_e) {
+    return setError(observer.root, _e);
+  }
+}
+
+function drain(root, queue, run) {
+  let rounds = 0;
+  while (filled(queue)) {
+    let round = take(queue);
+    rounds = rounds + 1 | 0;
+    if (rounds > 10000) {
+      setError(root, (new Error("tilia: observers wake each other without end")));
+    } else {
+      round.forEach(run);
+    }
+  };
+}
+
+function refresh(root) {
+  drain(root, root.stale, run);
+}
+
+function flush(root) {
+  let lock = root.lock;
+  root.lock = true;
+  refresh(root);
+  drain(root, root.expired, observer => {
+    run(observer);
+    refresh(root);
+  });
+  root.lock = lock;
   let gc = root.gc;
   if (gc.active.size >= gc.threshold) {
     gc.quarantine.forEach(w => {
@@ -117,7 +147,7 @@ function flush(root) {
     gc.quarantine = gc.active;
     gc.active = new Set();
   }
-  if (root.error === undefined) {
+  if (lock || root.error === undefined) {
     return;
   }
   let e = root.error;
@@ -125,20 +155,18 @@ function flush(root) {
   reraise(e);
 }
 
-function hold(root, fn) {
+function batch(root, fn) {
   if (root.lock) {
     return fn();
   }
   root.lock = true;
-  let v;
   try {
-    v = fn();
+    fn();
   } catch (_e) {
-    root.lock = false;
-    v = reraise(_e);
+    root.error = _e;
   }
   root.lock = false;
-  return v;
+  flush(root);
 }
 
 function unwatch(observer, prune) {
@@ -172,7 +200,20 @@ function unwatch(observer, prune) {
 }
 
 function _clear(observer) {
+  observer.waiting = false;
   unwatch(observer, true);
+}
+
+function warm(root, w) {
+  let c = w.computes.get(w.key);
+  if (c == null) {
+    return;
+  }
+  try {
+    return c.warm();
+  } catch (_e) {
+    return setError(root, _e);
+  }
 }
 
 function _ready(observer, notifyIfChanged) {
@@ -181,12 +222,7 @@ function _ready(observer, notifyIfChanged) {
     switch (match) {
       case "Pristine" :
         w.observers.add(observer);
-        let c = w.computes.get(w.key);
-        if (c == null) {
-          c === null;
-        } else {
-          c.warm();
-        }
+        warm(observer.root, w);
         return w.state !== "Pristine";
       case "Changed" :
       case "Cleared" :
@@ -197,6 +233,7 @@ function _ready(observer, notifyIfChanged) {
       observer.notify();
       return true;
     }
+    warm(observer.root, w);
     let w$1 = observeKey(w.observed, w.key, w.computes);
     w$1.observers.add(observer);
     observer.observing[idx] = w$1;
@@ -204,15 +241,18 @@ function _ready(observer, notifyIfChanged) {
   });
   let root = observer.root;
   let o = root.observer;
-  if ((o == null) || o !== observer) {
-    return;
-  } else {
+  if (o == null) {
+    o === null;
+  } else if (o === observer) {
     root.observer = undefined;
     if (!root.lock) {
       return flush(root);
     } else {
       return;
     }
+  }
+  if (notifyIfChanged && !root.lock && root.error !== undefined) {
+    return flush(root);
   }
 }
 
@@ -223,122 +263,141 @@ function notify(root, observed, key) {
   }
   observed.delete(key);
   watchers.state = "Changed";
-  let expired = root.expired;
   watchers.observers.forEach(observer => {
     unwatch(observer, false);
-    expired.add(observer);
+    observer.waiting = true;
+    observer.queue.push(observer);
   });
   if (!root.lock) {
     return flush(root);
   }
 }
 
-function set(node, isArray, _fromComputed, target, _key, _value) {
-  while (true) {
-    let value = _value;
-    let key = _key;
-    let fromComputed = _fromComputed;
-    let hadKey = Reflect.has(target, key);
-    let prev = Reflect.get(target, key);
-    let proxiable$1 = proxiable(value);
-    let same;
-    if (proxiable$1) {
-      let m = Reflect.get(value, metaKey);
-      same = (m == null) ? prev === value : m.target === prev;
-    } else {
-      same = prev === value;
-    }
-    if (same) {
-      return true;
-    }
-    if (!Reflect.set(target, key, value)) {
-      return false;
-    }
-    let key$1 = isArray && key === "length" ? indexKey : key;
-    if (proxiable$1) {
-      node.proxied.delete(key$1);
-    }
-    if (!fromComputed) {
-      let c = node.computes.get(key$1);
-      if (c == null) {
-        c === null;
-      } else {
-        node.computes.delete(key$1);
-        c.clear(false);
+function notifyBoth(param, key) {
+  let observed = param.observed;
+  let root = param.root;
+  let lock = root.lock;
+  root.lock = true;
+  notify(root, observed, key);
+  notify(root, observed, indexKey);
+  root.lock = lock;
+  if (!lock) {
+    return flush(root);
+  }
+}
+
+function uncompute(node, key) {
+  let c = node.computes.get(key);
+  if (c == null) {
+    return;
+  }
+  node.computes.delete(key);
+  c.clear(false);
+}
+
+function set(node, isArray, fromComputed, target, key, value) {
+  let hadKey = Object.hasOwn(target, key);
+  let prev = Reflect.get(target, key);
+  let proxiable$1 = proxiable(value);
+  let same;
+  if (prev === value) {
+    same = hadKey;
+  } else if (proxiable$1) {
+    let m = Reflect.get(value, metaKey);
+    same = (m == null) ? false : m.target === prev;
+  } else {
+    same = false;
+  }
+  if (same) {
+    return true;
+  }
+  if (!Reflect.set(target, key, value)) {
+    return false;
+  }
+  let key$1 = isArray && key === "length" ? indexKey : key;
+  if (proxiable$1) {
+    node.proxied.delete(key$1);
+  }
+  if (!fromComputed) {
+    uncompute(node, key$1);
+  }
+  let match = dynamic(value);
+  if (match == null) {
+    match === null;
+  } else {
+    batch(node.root, () => {
+      if (!hadKey) {
+        notify(node.root, node.observed, indexKey);
       }
-    }
-    let match = dynamic(value);
-    if (match == null) {
-      match === null;
-    } else {
       let w = node.observed.get(key$1);
       if (w == null) {
-        return true;
-      }
-      if (!(w.state === "Pristine" && w.observers.size > 0)) {
-        return true;
-      }
-      Reflect.set(target, key$1, prev);
-      let compile$1 = callback => compile(node, isArray, target, key$1, callback);
-      let setter = v => {
-        set(node, isArray, true, target, key$1, v);
-      };
-      let get = _value => {
-        while (true) {
-          let value = _value;
-          let dynamic$1 = dynamic(value);
-          if (dynamic$1 == null) {
-            return value;
-          }
-          let v;
-          switch (dynamic$1.TAG) {
-            case "Computed" :
-              v = compile$1(dynamic$1._0);
-              break;
-            case "Source" :
-              let source = dynamic$1._0;
-              let v$1 = source.value;
-              let val = {
-                contents: v$1
-              };
-              let set = v => {
-                val.contents = v;
-                setter(v);
-              };
-              v = compile$1((set(v$1), () => {
-                let callback = source.source;
-                callback(val.contents, set);
-                return val.contents;
-              }));
-              break;
-            case "Store" :
-              let store = dynamic$1._0;
-              v = compile$1(() => store.store(setter));
-              break;
-            case "Compiled" :
-              let rebuild = dynamic$1._0.rebuild;
-              v = rebuild();
-              break;
-          }
-          if (!proxiable(v)) {
-            return v;
-          }
-          _value = v;
-          continue;
+        w === null;
+      } else if (w.state === "Pristine" && w.observers.size > 0) {
+        Reflect.set(target, key$1, prev);
+        let compile$1 = callback => compile(node, isArray, target, key$1, callback);
+        let setter = v => {
+          set(node, isArray, true, target, key$1, v);
         };
-      };
-      let v = get(value);
-      _value = v;
-      _key = key$1;
-      _fromComputed = true;
-      continue;
-    }
-    notify(node.root, node.observed, key$1);
-    if (!hadKey) {
-      notify(node.root, node.observed, indexKey);
-    }
+        let get = _value => {
+          while (true) {
+            let value = _value;
+            let dynamic$1 = dynamic(value);
+            if (dynamic$1 == null) {
+              return value;
+            }
+            let v;
+            switch (dynamic$1.TAG) {
+              case "Computed" :
+                v = compile$1(dynamic$1._0);
+                break;
+              case "Source" :
+                let source = dynamic$1._0;
+                let v$1 = source.value;
+                let val = {
+                  contents: v$1
+                };
+                let set = v => {
+                  val.contents = v;
+                  setter(v);
+                };
+                v = compile$1((set(v$1), () => {
+                  let callback = source.source;
+                  callback(val.contents, set);
+                  return val.contents;
+                }));
+                break;
+              case "Store" :
+                let store = dynamic$1._0;
+                v = compile$1(() => store.store(setter));
+                break;
+              case "Compiled" :
+                let rebuild = dynamic$1._0.rebuild;
+                v = rebuild();
+                break;
+            }
+            if (!proxiable(v)) {
+              return v;
+            }
+            _value = v;
+            continue;
+          };
+        };
+        let v = get(value);
+        set(node, isArray, true, target, key$1, v);
+        return;
+      }
+      notify(node.root, node.observed, key$1);
+    });
     return true;
-  };
+  }
+  if (hadKey) {
+    notify(node.root, node.observed, key$1);
+  } else if (prev === value) {
+    notify(node.root, node.observed, indexKey);
+  } else {
+    notifyBoth(node, key$1);
+  }
+  return true;
 }
 
 function compile(node, isArray, target, key, callback) {
@@ -384,28 +443,33 @@ function compile(node, isArray, target, key, callback) {
     } else {
       lastValue.v = curr;
     }
-    let o_root = node.root;
-    let o_observing = [];
     let o = {
-      root: o_root,
+      root: node.root,
       notify: notify,
-      observing: o_observing
+      observing: [],
+      queue: node.root.stale,
+      waiting: false
     };
     observer.o = o;
-    let previous = node.root.observer;
+    let match = node.root;
+    let previous = match.observer;
+    let lock = match.lock;
     node.root.observer = o;
+    node.root.lock = true;
     let v;
     try {
-      v = hold(node.root, callback);
+      v = callback();
     } catch (_e) {
+      node.root.lock = lock;
       _clear(o);
       node.root.observer = previous;
       compute.rebuild = () => rethrow(_e);
       Reflect.set(target, key, compiled);
       v = rethrow(_e);
     }
+    node.root.lock = lock;
     node.root.observer = previous;
-    if (o_observing.length === 0) {
+    if (o.observing.length === 0) {
       _clear(o);
       node.computes.delete(key);
     } else {
@@ -487,18 +551,35 @@ function proxify(root, _target) {
     let meta = ((node.target = target, node));
     let isArray = Array.isArray(target);
     let proxy = new Proxy(target, {
-      set: (extra, extra$1, extra$2) => set(node, isArray, false, extra, extra$1, extra$2),
+      set: isArray ? (extra, extra$1, extra$2) => {
+          let last = extra.length - 1 | 0;
+          if (extra$1 === "length" && extra$2 <= last && Object.hasOwn(extra, last.toString())) {
+            batch(root, () => {
+              set(node, true, false, extra, extra$1, extra$2);
+              for (let i = extra.length; i <= last; ++i) {
+                let key = i.toString();
+                node_proxied.delete(key);
+                uncompute(node, key);
+                notify(root, node_observed, key);
+              }
+            });
+            return true;
+          } else {
+            return set(node, true, false, extra, extra$1, extra$2);
+          }
+        } : (extra, extra$1, extra$2) => set(node, false, false, extra, extra$1, extra$2),
       deleteProperty: (extra, extra$1) => {
+        let hadKey = Object.hasOwn(extra, extra$1);
         let res = Reflect.deleteProperty(extra, extra$1);
         node_proxied.delete(extra$1);
-        let c = node_computes.get(extra$1);
-        if (c == null) {
-          c === null;
-        } else {
-          node_computes.delete(extra$1);
-          c.clear(false);
+        uncompute(node, extra$1);
+        if (hadKey) {
+          if (isArray) {
+            notify(root, node_observed, extra$1);
+          } else {
+            notifyBoth(node, extra$1);
+          }
         }
-        notify(root, node_observed, extra$1);
         return res;
       },
       get: (extra, extra$1) => {
@@ -652,36 +733,48 @@ function makeCarve(root) {
 
 function makeObserve(root) {
   return callback => {
+    let live = {
+      contents: true
+    };
     let clear = {
       contents: () => {}
     };
     let notify = () => {
       let previous = root.observer;
-      let observer_observing = [];
       let observer = {
         root: root,
         notify: notify,
-        observing: observer_observing
+        observing: [],
+        queue: root.expired,
+        waiting: false
       };
       root.observer = observer;
       let o = observer;
       clear.contents = () => _clear(o);
       try {
-        hold(root, callback);
-        _ready(o, true);
+        callback();
+        if (live.contents) {
+          _ready(o, true);
+        }
       } catch (_e) {
         setError(root, _e);
         _clear(o);
       }
       root.observer = previous;
     };
-    notify();
-    return () => clear.contents();
+    batch(root, notify);
+    return () => {
+      live.contents = false;
+      clear.contents();
+    };
   };
 }
 
 function makeWatch(root, observe_) {
   return (callback, effect) => {
+    let live = {
+      contents: true
+    };
     let clear = {
       contents: () => {}
     };
@@ -698,33 +791,32 @@ function makeWatch(root, observe_) {
       let o = observe_(notify);
       clear.contents = () => _clear(o);
       guard(o, () => {
-        let v = hold(root, callback);
+        let v = callback();
         o.root.observer = undefined;
-        hold(root, () => effect(v));
-        _ready(o, false);
+        if (live.contents) {
+          effect(v);
+        }
+        if (live.contents) {
+          refresh(root);
+          return _ready(o, false);
+        }
       });
       root.observer = previous;
     };
-    let previous = root.observer;
-    let o = observe_(notify);
-    clear.contents = () => _clear(o);
-    guard(o, () => {
-      hold(root, callback);
-      _ready(o, false);
+    batch(root, () => {
+      let previous = root.observer;
+      let o = observe_(notify);
+      clear.contents = () => _clear(o);
+      guard(o, () => {
+        callback();
+        _ready(o, false);
+      });
+      root.observer = previous;
     });
-    root.observer = previous;
-    return () => clear.contents();
-  };
-}
-
-function makeBatch(root) {
-  return callback => {
-    if (root.lock) {
-      return callback();
-    } else {
-      hold(root, callback);
-      return flush(root);
-    }
+    return () => {
+      live.contents = false;
+      clear.contents();
+    };
   };
 }
 
@@ -824,7 +916,8 @@ function make(gcOpt) {
   };
   let root = {
     observer: undefined,
-    expired: new Set(),
+    expired: [],
+    stale: [],
     lock: false,
     error: undefined,
     id: Math.random(),
@@ -832,16 +925,17 @@ function make(gcOpt) {
   };
   let tilia = makeTilia(root);
   let _observe = extra => {
-    let observer_observing = [];
     let observer = {
       root: root,
       notify: extra,
-      observing: observer_observing
+      observing: [],
+      queue: root.expired,
+      waiting: false
     };
     root.observer = observer;
     return observer;
   };
-  return connector(tilia, makeCarve(root), makeObserve(root), makeWatch(root, _observe), makeBatch(root), value => {
+  return connector(tilia, makeCarve(root), makeObserve(root), makeWatch(root, _observe), callback => batch(root, callback), value => {
     let s = tilia({
       value: value
     });
@@ -925,7 +1019,7 @@ let observe = _ctx.observe;
 
 let watch = _ctx.watch;
 
-let batch = _ctx.batch;
+let batch$1 = _ctx.batch;
 
 let signal = _ctx.signal;
 
@@ -947,7 +1041,7 @@ export {
   carve,
   observe,
   watch,
-  batch,
+  batch$1 as batch,
   signal,
   derived,
   readonly$1 as readonly,

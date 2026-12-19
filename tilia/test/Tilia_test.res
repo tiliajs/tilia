@@ -6,6 +6,10 @@ let watch = (fn, effect) => watch(fn, effect)->ignore
 
 %%raw(`function throwString(e) { throw new Error(e) }`)
 
+// The compiler removes a read that is not used.
+%%raw(`function read() {}`)
+external read: 'a => unit = "read"
+
 external throw: 'a => 'b = "throwString"
 
 module TestObject = {
@@ -2308,5 +2312,406 @@ describe("Tilia", () => {
     let p = tilia(target)
     expect(p["child"]["name"]).toBe("Ada")
     expect(m.count).toBe(0)
+  })
+
+  // === One queue of notifications ===
+
+  it("Should never run an observer after its end", () => {
+    let runs = stop => {
+      let r = make()
+      let (s, set) = r.signal(1)
+      let seen = []
+      stop(r, s, set, seen)
+      set(3)
+      seen
+    }
+    // After a write in the same batch
+    expect(
+      runs((r, s, set, seen) => {
+        let cancel = r.observe(() => seen->Array.push(s.value))
+        r.batch(
+          () => {
+            set(2)
+            cancel()
+          },
+        )
+      }),
+    ).toEqual([1])
+    // By an observer that the same write woke
+    expect(
+      runs((r, s, set, seen) => {
+        let cancel = ref(() => ())
+        r.observe(
+          () =>
+            if s.value === 2 {
+              cancel.contents()
+            },
+        )->ignore
+        cancel := r.observe(() => seen->Array.push(s.value))
+        set(2)
+      }),
+    ).toEqual([1])
+    // By itself
+    expect(
+      runs((r, s, set, seen) => {
+        let cancel = ref(() => ())
+        cancel :=
+          r.observe(
+            () => {
+              seen->Array.push(s.value)
+              if s.value === 2 {
+                cancel.contents()
+              }
+            },
+          )
+        set(2)
+      }),
+    ).toEqual([1, 2])
+    // By the effect of a watch
+    expect(
+      runs((r, s, set, seen) => {
+        let cancel = ref(() => ())
+        cancel :=
+          r.watch(
+            () => s.value,
+            v => {
+              seen->Array.push(v)
+              cancel.contents()
+            },
+          )
+        set(2)
+      }),
+    ).toEqual([2])
+  })
+
+  // Runs fn without its logs and returns the message of its error.
+  let message: (unit => unit) => string = %raw(`fn => {
+    const error = console.error
+    console.error = () => {}
+    try { fn(); return "" } catch (e) { return e.message ?? e } finally { console.error = error }
+  }`)
+
+  it("Should notify the other observers when a computed throws", () => {
+    let r = make()
+    let (s, set) = r.signal(1)
+    let bad = r.derived(() => s.value === 2 ? throw("boom") : s.value)
+    let seen = []
+    r.observe(() => read(bad.value))->ignore
+    r.observe(() => seen->Array.push(s.value))->ignore
+    expect(message(() => set(2))).toBe("boom")
+    set(3)
+    expect(seen).toEqual([1, 2, 3])
+  })
+
+  it("Should keep the subscriptions of a render when a pruned computed throws", () => {
+    let r = make()
+    let (s, set) = r.signal(1)
+    let (other, setOther) = r.signal(1)
+    let bad = r.derived(() => s.value === 2 ? throw("boom") : s.value)
+    let first = r._observe(() => ())
+    read(bad.value)
+    _done(first)
+    _ready(first, true)
+    let m = {called: false}
+    let second = r._observe(() => m.called = true)
+    read(bad.value)
+    read(other.value)
+    _done(second)
+    _clear(first)
+    set(2)
+    // The error is for the render, and not for the next write.
+    expect(message(() => _ready(second, true))).toBe("boom")
+    setOther(2)
+    expect(m.called).toBe(true)
+  })
+
+  it("Should keep a new observer when another one throws", () => {
+    let r = make()
+    let (bad, setBad) = r.signal(false)
+    let (s, set) = r.signal(1)
+    let seen = []
+    r.observe(
+      () =>
+        if bad.value {
+          throw("boom")
+        },
+    )->ignore
+    let text = message(
+      () =>
+        r.observe(
+          () => {
+            setBad(true)
+            seen->Array.push(s.value)
+          },
+        )->ignore,
+    )
+    expect(text).toBe("boom")
+    set(2)
+    expect(seen).toEqual([1, 2])
+  })
+
+  it("Should surface an error that is not an object", () => {
+    let r = make()
+    let (s, set) = r.signal(1)
+    r.observe(() => s.value === 2 ? %raw(`(() => { throw "text" })()`) : ())->ignore
+    expect(message(() => set(2))).toBe("text")
+  })
+
+  it("Should notify the writes of a batch that throws", () => {
+    let r = make()
+    let (s, set) = r.signal(1)
+    let seen = []
+    r.observe(() => seen->Array.push(s.value))->ignore
+    let text = message(
+      () =>
+        r.batch(
+          () => {
+            set(2)
+            throw("boom")
+          },
+        ),
+    )
+    expect(text).toBe("boom")
+    expect(seen).toEqual([1, 2])
+  })
+
+  it("Should throw the error of the batch before the error of an observer", () => {
+    let r = make()
+    let (s, set) = r.signal(1)
+    r.observe(() => s.value === 2 ? throw("observer") : ())->ignore
+    let text = message(
+      () =>
+        r.batch(
+          () => {
+            set(2)
+            throw("batch")
+          },
+        ),
+    )
+    expect(text).toBe("batch")
+  })
+
+  it("Should flush to the end when the console throws", () => {
+    let r = make()
+    let (s, set) = r.signal(1)
+    let seen = []
+    r.observe(() => s.value === 2 ? throw("boom") : ())->ignore
+    r.observe(() => seen->Array.push(s.value))->ignore
+    let quiet: (unit => unit) => unit = %raw(`fn => {
+      const error = console.error
+      console.error = () => { throw new Error("console") }
+      try { fn() } catch {} finally { console.error = error }
+    }`)
+    quiet(() => set(2))
+    set(3)
+    expect(seen).toEqual([1, 2, 3])
+  })
+
+  it("Should keep the batch and the flush after _canopy", () => {
+    let r = make()
+    let (a, setA) = r.signal(0)
+    let (b, setB) = r.signal(0)
+    let seen = []
+    let calm = {count: 0}
+    r.observe(() => seen->Array.push(a.value + b.value))->ignore
+    r.batch(
+      () => {
+        setA(1)
+        _canopy(a)->ignore
+        setA(2)
+        setB(2)
+      },
+    )
+    expect(seen).toEqual([0, 1, 4])
+    // In an observer, after the error of another one
+    r.observe(() => a.value === 3 ? throw("boom") : ())->ignore
+    r.observe(
+      () => {
+        _canopy(b)->ignore
+        calm.count = calm.count + a.value
+      },
+    )->ignore
+    r.observe(() => seen->Array.push(a.value))->ignore
+    expect(message(() => setA(3))).toBe("boom")
+    setA(4)
+    expect(calm.count).toBe(2 + 3 + 4)
+    expect(seen->Array.at(-1)).toEqual(Some(4))
+  })
+
+  it("Should end a flush where two observers wake each other", () => {
+    let r = make()
+    let (a, setA) = r.signal(0)
+    let (b, setB) = r.signal(0)
+    r.observe(() => setB(a.value + 1))->ignore
+    let text = message(() => r.observe(() => setA(b.value + 1))->ignore)
+    expect(text).toBe("tilia: observers wake each other without end")
+    // The context still works.
+    let seen = []
+    r.observe(() => seen->Array.push(a.value))->ignore
+    setA(-1)
+    expect(seen->Array.at(-1)).toEqual(Some(-1))
+  })
+
+  it("Should keep a value that replaces a computed after a write in a batch", () => {
+    let r = make()
+    let (s, set) = r.signal("a")
+    let p = r.tilia({city: computed(() => s.value), zip: 0})
+    let seen = []
+    r.observe(() => seen->Array.push(p.city))->ignore
+    r.batch(
+      () => {
+        set("b")
+        p.city = "mine"
+      },
+    )
+    expect(p.city).toBe("mine")
+    expect(seen).toEqual(["a", "mine"])
+  })
+
+  it("Should not show an old computed value to an observer", () => {
+    let r = make()
+    let a = r.tilia({count: 1})
+    let b = r.tilia({count: 1})
+    let ten = r.derived(
+      () => {
+        read(b.count)
+        a.count * 10
+      },
+    )
+    let seen = []
+    r.observe(() => seen->Array.push((a.count, ten.value)))->ignore
+    // The computed observes again, after the observer.
+    b.count = 2
+    r.batch(() => a.count = 2)
+    expect(seen).toEqual([(1, 10), (2, 20)])
+  })
+
+  it("Should not retrigger watch by its own write through a computed", () => {
+    let r = make()
+    let (s, set) = r.signal(1)
+    let ten = r.derived(() => s.value * 10)
+    let seen = []
+    r.watch(
+      () => ten.value,
+      v => {
+        seen->Array.push(v)
+        if Array.length(seen) < 5 {
+          set(s.value + 1)
+        }
+      },
+    )->ignore
+    set(2)
+    expect(seen).toEqual([20])
+    // Another write
+    set(5)
+    expect(seen).toEqual([20, 50])
+  })
+
+  // === Keys ===
+
+  let keysAfter = change => {
+    let r = make()
+    let o = r.tilia(TestObject.make())
+    TestObject.set(o, "a", "1")
+    let seen = []
+    r.observe(() => seen->Array.push(TestObject.keys(o)->Array.join(",")))->ignore
+    change(o)
+    seen
+  }
+
+  it("Should notify a reader of the keys on key deletion", () => {
+    expect(keysAfter(o => TestObject.remove(o, "a"))).toEqual(["a", ""])
+    // No key, no change
+    expect(keysAfter(o => TestObject.remove(o, "b"))).toEqual(["a"])
+  })
+
+  it("Should notify a reader of the keys of a new computed", () => {
+    expect(keysAfter(o => TestObject.set(o, "b", computed(() => "2")))).toEqual(["a", "a,b"])
+  })
+
+  it("Should notify a reader of the keys of a new key named as a method", () => {
+    expect(keysAfter(o => TestObject.set(o, "toString", "1"))).toEqual(["a", "a,toString"])
+  })
+
+  it("Should run a reader of a key and of the keys once on key deletion", () => {
+    let r = make()
+    let o = r.tilia(TestObject.make())
+    TestObject.set(o, "a", "1")
+    let m = {count: 0}
+    r.observe(
+      () => {
+        TestObject.keys(o)->Array.forEach(k => read(TestObject.get(o, k)))
+        m.count = m.count + 1
+      },
+    )->ignore
+    TestObject.remove(o, "a")
+    expect(m.count).toBe(2)
+  })
+
+  it("Should add a key with an undefined value", () => {
+    expect(keysAfter(o => TestObject.set(o, "b", %raw(`undefined`)))).toEqual(["a", "a,b"])
+    let list: array<option<int>> = tilia([])
+    list->Array.push(None)
+    expect(list).toEqual([None])
+  })
+
+  it("Should notify a reader of an entry when the length removes it", () => {
+    let r = make()
+    let list = r.tilia(["a", "b"])
+    let seen = []
+    r.observe(() => seen->Array.push(list[1]))->ignore
+    %raw(`list.length = 1`)->ignore
+    expect(seen).toEqual([Some("b"), None])
+  })
+
+  it("Should run a watch once when an array method removes an entry", () => {
+    let r = make()
+    let list = r.tilia(["a", "b", "c"])
+    let seen = []
+    r.watch(() => Array.length(list), v => seen->Array.push(v))->ignore
+    let last = {count: 0}
+    r.watch(() => list[2], _ => last.count = last.count + 1)->ignore
+    list->Array.pop->ignore
+    list->Array.shift->ignore
+    expect(seen).toEqual([2, 1])
+    expect(last.count).toBe(1)
+  })
+
+  it("Should not notify a reader of a missing key that is set to undefined", () => {
+    let r = make()
+    let o = r.tilia(TestObject.make())
+    let m = {count: 0}
+    r.watch(() => TestObject.get(o, "a"), _ => m.count = m.count + 1)->ignore
+    TestObject.set(o, "a", %raw(`undefined`))
+    expect(m.count).toBe(0)
+  })
+
+  it("should not trigger on setting the proxy that the key holds", () => {
+    let r = make()
+    let p = r.tilia(person())
+    let a = r.tilia({city: "Truth", zip: 1})
+    p.address = a
+    let m = {count: 0}
+    r.observe(
+      () => {
+        read(p.address)
+        m.count = m.count + 1
+      },
+    )->ignore
+    p.address = a
+    expect(m.count).toBe(1)
+  })
+
+  // === Renders and setters ===
+
+  it("Should notify a render when a computed replaces a value before ready", () => {
+    let p = tilia({name: "John", username: "jo"})
+    let m = {called: false}
+    let o = _observe(() => m.called = true)
+    expect(p.name).toBe("John")
+    _done(o)
+    p.name = computed(() => p.username)
+    _ready(o, true)
+    expect(m.called).toBe(true)
   })
 })

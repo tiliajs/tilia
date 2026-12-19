@@ -1,5 +1,4 @@
 module Reflect = {
-  external has: ('a, string) => bool = "Reflect.has"
   external get: ('a, string) => 'b = "Reflect.get"
   external maybeGet: ('a, string) => nullable<'b> = "Reflect.get"
   external set: ('a, string, 'b) => bool = "Reflect.set"
@@ -80,6 +79,7 @@ type dynamic<'a, 'b> =
 
 module Typeof = {
   external array: 'a => bool = "Array.isArray"
+  external int: 'a => int = "%identity"
 
   let proxiable: 'a => bool = %raw(`
 function(v) {
@@ -121,6 +121,13 @@ module Dict = {
   @send external delete: (t<'a>, string) => unit = "delete"
 }
 
+module Queue = {
+  // Empties the queue
+  let take: array<'a> => array<'a> = %raw(`queue => queue.splice(0)`)
+  // A root made by tilia 6.0.5 in the same page has no such queue.
+  let filled: array<'a> => bool = %raw(`queue => queue?.length > 0`)
+}
+
 type dict<'a> = Dict.t<'a>
 type error
 
@@ -146,6 +153,9 @@ type rec observer = {
   notify: unit => unit,
   // What this observer is observing (a list of watchers)
   observing: observing,
+  // Where it waits for the next flush: root.expired, or root.stale
+  queue: array<observer>,
+  mutable waiting: bool,
 }
 // Observed key => watchers
 and observed = dict<watchers>
@@ -175,8 +185,10 @@ and gc = {
 }
 and root = {
   mutable observer: nullable<observer>,
-  // List of watchers to clear on next flush
-  mutable expired: Set.t<observer>,
+  // Observers to notify on next flush
+  expired: array<observer>,
+  // Computed values to rebuild before the next observer runs
+  stale: array<observer>,
   // If set to true, wait for end of batch before flush
   mutable lock: bool,
   mutable error: nullable<error>,
@@ -189,14 +201,10 @@ and root = {
 and observing = array<watchers>
 
 let setError: (root, 'a) => unit = %raw(`function (root, e) {
-  if (typeof e === "object" && e !== null) {
-    if (e.stack) {
-      console.error(cleanTrace(e.stack));
-    } else {
-      console.error(e);
-    }
-    root.error = e;
-  }
+  // The flush throws the first error.
+  root.error ??= e;
+  // A console that throws must not stop the flush.
+  try { console.error(e?.stack ? cleanTrace(e.stack) : e) } catch {}
 }`)
 
 /** Per-proxy reactive state. Same JS object as [node] after [target] is set (see [proxify]). */
@@ -261,7 +269,7 @@ let _meta: 'a => nullable<meta<'a>> = p => Reflect.get(p, metaKey)
 
 @inline
 let _observe = (root, notify) => {
-  let observer = {root, notify, observing: []}
+  let observer = {root, notify, observing: [], queue: root.expired, waiting: false}
   root.observer = Value(observer)
   observer
 }
@@ -283,15 +291,45 @@ let observeKey = (observed, key, computes) => {
   }
 }
 
-let flush = root => {
-  if Set.size(root.expired) > 0 {
-    while Set.size(root.expired) > 0 {
-      let expired = root.expired
-      root.expired = Set.make()
-      // We need to notify
-      Set.forEach(expired, observer => observer.notify())
+// A throw ends its observer only.
+let run = observer =>
+  if observer.waiting {
+    observer.waiting = false
+    try observer.notify() catch {
+    | _e => setError(observer.root, %raw(`_e`))
     }
   }
+
+let maxRounds = 10_000
+
+// A round runs the observers that wait, and the next one those they woke.
+let drain = (root, queue, run) => {
+  let rounds = ref(0)
+  while Queue.filled(queue) {
+    let round = Queue.take(queue)
+    rounds := rounds.contents + 1
+    if rounds.contents > maxRounds {
+      setError(root, %raw(`new Error("tilia: observers wake each other without end")`))
+    } else {
+      Array.forEach(round, run)
+    }
+  }
+}
+
+// An observer must not see a computed value that waits for its rebuild.
+let refresh = root => drain(root, root.stale, run)
+
+// The lock keeps one queue: an observer that expires during the flush waits for
+// the next round. _canopy also flushes inside a batch or a flush.
+let flush = root => {
+  let lock = root.lock
+  root.lock = true
+  refresh(root)
+  drain(root, root.expired, observer => {
+    run(observer)
+    refresh(root)
+  })
+  root.lock = lock
 
   let gc = root.gc
   if Set.size(gc.active) >= gc.threshold {
@@ -305,28 +343,24 @@ let flush = root => {
     gc.quarantine = gc.active
     gc.active = Set.make()
   }
-  if root.error !== Undefined {
+  if !lock && root.error !== Undefined {
     let e = root.error
     root.error = Undefined
     reraise(e)
   }
 }
 
-// Runs fn with the lock: writes in fn wait for its end to flush. A throw
-// releases the lock.
-let hold = (root, fn) =>
+// Runs fn, then flushes once. A throw of fn passes through the flush.
+let batch = (root, fn) =>
   if root.lock {
     fn()
   } else {
     root.lock = true
-    let v = try fn() catch {
-    | _e => {
-        root.lock = false
-        reraise(%raw(`_e`))
-      }
+    try fn() catch {
+    | _e => root.error = %raw(`_e`)
     }
     root.lock = false
-    v
+    flush(root)
   }
 
 let unwatch = (observer: observer, prune: bool) => {
@@ -361,7 +395,20 @@ let unwatch = (observer: observer, prune: bool) => {
   }
 }
 
-let _clear = (observer: observer) => unwatch(observer, true)
+let _clear = (observer: observer) => {
+  observer.waiting = false
+  unwatch(observer, true)
+}
+
+// A computed that throws here does not stop the subscription to the other keys.
+let warm = (root, w: watchers) =>
+  switch Dict.get(w.computes, w.key) {
+  | Value(c) =>
+    try c.warm() catch {
+    | _e => setError(root, %raw(`_e`))
+    }
+  | _ => ()
+  }
 
 let _ready = (observer: observer, notifyIfChanged: bool) => {
   ignore(
@@ -369,10 +416,7 @@ let _ready = (observer: observer, notifyIfChanged: bool) => {
       switch w.state {
       | Pristine => {
           ignore(Set.add(w.observers, observer))
-          switch Dict.get(w.computes, w.key) {
-          | Value(c) => c.warm()
-          | _ => ()
-          }
+          warm(observer.root, w)
           // The warm value changed: the observer is notified.
           w.state !== Pristine
         }
@@ -383,7 +427,9 @@ let _ready = (observer: observer, notifyIfChanged: bool) => {
         }
       | _ => {
           // Cleared or Changed, but without notifyIfChanged.
-          // We need to re-subscribe to the key
+          // We need to re-subscribe to the key. A computed is built first: its
+          // new value is not a change for this observer.
+          warm(observer.root, w)
           let w = observeKey(w.observed, w.key, w.computes)
           ignore(Set.add(w.observers, observer))
           observer.observing[idx] = w
@@ -400,6 +446,9 @@ let _ready = (observer: observer, notifyIfChanged: bool) => {
         flush(root)
       }
     }
+  // The error of a computed value is for the render that reads it, and not for
+  // the next write.
+  | _ if notifyIfChanged && !root.lock && root.error !== Undefined => flush(root)
   | _ => ()
   }
 }
@@ -428,12 +477,11 @@ let notify = (root, observed, key) => {
       Dict.delete(observed, key)
       watchers.state = Changed
 
-      let expired = root.expired
-
       // Notify
       Set.forEach(watchers.observers, observer => {
         unwatch(observer, false)
-        Set.add(expired, observer)
+        observer.waiting = true
+        Array.push(observer.queue, observer)
       })
 
       // Only the lock holds the flush. An observer only collects reads, so
@@ -492,6 +540,39 @@ let getValue = (compile, set, value) => {
 type observerRef = {mutable o: nullable<observer>}
 type lastValue<'a> = {mutable v: 'a}
 
+// One flush: a reader of the key and of the list of keys runs once.
+let notifyBoth = ({root, observed}: node<'c>, key: string) => {
+  let lock = root.lock
+  root.lock = true
+  notify(root, observed, key)
+  notify(root, observed, indexKey)
+  root.lock = lock
+  if !lock {
+    flush(root)
+  }
+}
+
+let uncompute = (node: node<'c>, key: string) =>
+  switch Dict.get(node.computes, key) {
+  | Value(c) => {
+      Dict.delete(node.computes, key)
+      c.clear(false)
+    }
+  | _ => ()
+  }
+
+let deleteProperty = (node: node<'c>, isArray: bool, target: 'a, key: string) => {
+  let hadKey = Object.hasOwn(target, key)
+  let res = Reflect.deleteProperty(target, key)
+  Dict.delete(node.proxied, key)
+  uncompute(node, key)
+  if hadKey {
+    // The length of an array does not change.
+    isArray ? notify(node.root, node.observed, key) : notifyBoth(node, key)
+  }
+  res
+}
+
 let rec set = (
   node: node<'c>,
   isArray: bool,
@@ -500,16 +581,18 @@ let rec set = (
   key: string,
   value: 'b,
 ) => {
-  let hadKey = Reflect.has(target, key)
+  let hadKey = Object.hasOwn(target, key)
   let prev = Reflect.get(target, key)
   let proxiable = Typeof.proxiable(value)
-  let same = if proxiable {
+  let same = if prev === value {
+    hadKey
+  } else if proxiable {
     switch _meta(value) {
     | Value(m) => m.target === prev
-    | _ => prev === value
+    | _ => false
     }
   } else {
-    prev === value
+    false
   }
   if same {
     true
@@ -528,37 +611,42 @@ let rec set = (
       }
       if !fromComputed {
         // Not a computed rebuild: clear any existing compute on this key
-        switch Dict.get(node.computes, key) {
-        | Value(c) => {
-            Dict.delete(node.computes, key)
-            c.clear(false)
-          }
-        | _ => ()
-        }
+        uncompute(node, key)
       }
       switch Typeof.dynamic(value) {
       | Undefined | Null => {
-          notify(node.root, node.observed, key)
-          if !hadKey {
-            // new key: trigger index
+          if hadKey {
+            notify(node.root, node.observed, key)
+          } else if prev === value {
+            // new key without a value: its readers see no change
             notify(node.root, node.observed, indexKey)
+          } else {
+            // new key: trigger index
+            notifyBoth(node, key)
           }
           true
         }
       | Value(_) =>
         // Dynamic value
-        switch Dict.get(node.observed, key) {
-        | Value(w) if w.state === Pristine && Set.size(w.observers) > 0 => {
-            // Computed value is observed: rebuild and notify if changed
-            // Put back previous value to detect changes
-            ignore(Reflect.set(target, key, prev))
-            let compile = callback => compile(node, isArray, target, key, callback)
-            let setter = v => ignore(set(node, isArray, true, target, key, v))
-            let v = getValue(compile, setter, value)
-            set(node, isArray, true, target, key, v)
+        batch(node.root, () => {
+          if !hadKey {
+            notify(node.root, node.observed, indexKey)
           }
-        | _ => true
-        }
+          switch Dict.get(node.observed, key) {
+          | Value(w) if w.state === Pristine && Set.size(w.observers) > 0 => {
+              // Computed value is observed: rebuild and notify if changed
+              // Put back previous value to detect changes
+              ignore(Reflect.set(target, key, prev))
+              let compile = callback => compile(node, isArray, target, key, callback)
+              let setter = v => ignore(set(node, isArray, true, target, key, v))
+              let v = getValue(compile, setter, value)
+              ignore(set(node, isArray, true, target, key, v))
+            }
+          // A render that read this key is not ready yet: it must run again.
+          | _ => notify(node.root, node.observed, key)
+          }
+        })
+        true
       }
     }
   }
@@ -614,15 +702,16 @@ and compile = (node: node<'c>, isArray: bool, target: 'a, key: string, callback:
     } else {
       lastValue.v = curr
     }
-    let o: observer = {root: node.root, notify, observing: []}
+    let o: observer = {root: node.root, notify, observing: [], queue: node.root.stale, waiting: false}
     observer.o = Value(o)
 
-    let previous = node.root.observer
+    let {observer: previous, lock} = node.root
     node.root.observer = Value(o)
-    let v = try {
-      hold(node.root, callback)
-    } catch {
+    // Writes in the callback wait for a flush.
+    node.root.lock = true
+    let v = try callback() catch {
     | _e => {
+        node.root.lock = lock
         _clear(o)
         node.root.observer = previous
         // A blown computed must never run again: replace its rebuild with a
@@ -635,6 +724,7 @@ and compile = (node: node<'c>, isArray: bool, target: 'a, key: string, callback:
       }
     }
 
+    node.root.lock = lock
     // We need to reset previous observer before calling setReady so that
     // setReady does not trigger flush.
     node.root.observer = previous
@@ -699,18 +789,24 @@ and compile = (node: node<'c>, isArray: bool, target: 'a, key: string, callback:
   rebuild()
 }
 
-let deleteProperty = (node: node<'c>, target: 'a, key: string) => {
-  let res = Reflect.deleteProperty(target, key)
-  Dict.delete(node.proxied, key)
-  switch Dict.get(node.computes, key) {
-  | Value(c) => {
-      Dict.delete(node.computes, key)
-      c.clear(false)
-    }
-  | _ => ()
+// A shorter length removes entries: their readers hear it. An array method
+// deletes the entries itself before it sets the length.
+let setEntry = (node: node<'c>, target: array<'a>, key: string, value: 'b) => {
+  let last = Array.length(target) - 1
+  if key === "length" && Typeof.int(value) <= last && Object.hasOwn(target, Int.toString(last)) {
+    batch(node.root, () => {
+      ignore(set(node, true, false, target, key, value))
+      for i in Array.length(target) to last {
+        let key = Int.toString(i)
+        Dict.delete(node.proxied, key)
+        uncompute(node, key)
+        notify(node.root, node.observed, key)
+      }
+    })
+    true
+  } else {
+    set(node, true, false, target, key, value)
   }
-  notify(node.root, node.observed, key)
-  res
 }
 
 let rec get = (node: node<'c>, meta: meta<'a>, isArray: bool, target: 'a, key: string): 'b => {
@@ -784,8 +880,8 @@ and proxify = (root: root, target: 'a): meta<'a> => {
     let proxy = Proxy.make(
       target,
       {
-        "set": set(node, isArray, false, ...),
-        "deleteProperty": deleteProperty(node, ...),
+        "set": isArray ? setEntry(node, ...) : set(node, false, false, ...),
+        "deleteProperty": deleteProperty(node, isArray, ...),
         "get": get(node, meta, isArray, ...),
         "ownKeys": ownKeys(node.root, node.observed, node.computes, ...),
       },
@@ -838,6 +934,7 @@ let makeCarve = (root: root) =>
 
 let makeObserve = (root: root) =>
   (callback: unit => unit) => {
+    let live = ref(true)
     let clear = ref(() => ())
     let rec notify = () => {
       // A flush can run this inside a render: the render keeps its observer.
@@ -845,8 +942,11 @@ let makeObserve = (root: root) =>
       let o = _observe(root, notify)
       clear := (() => _clear(o))
       try {
-        hold(root, callback)
-        _ready(o, true)
+        callback()
+        // The callback can stop its own observation.
+        if live.contents {
+          _ready(o, true)
+        }
       } catch {
       | _e => {
           setError(root, %raw(`_e`))
@@ -855,12 +955,18 @@ let makeObserve = (root: root) =>
       }
       root.observer = previous
     }
-    notify()
-    () => clear.contents()
+    // The error of another observer is thrown at the end of the batch, and not
+    // inside this observer.
+    batch(root, notify)
+    () => {
+      live := false
+      clear.contents()
+    }
   }
 
 let makeWatch = (root, observe_) =>
   (callback: unit => 'a, effect: 'a => unit) => {
+    let live = ref(true)
     let clear = ref(() => ())
     // Like observe, a throw logs the error, stops the watch and resets
     // root.observer. The flush re-throws the error.
@@ -877,34 +983,38 @@ let makeWatch = (root, observe_) =>
       let o = observe_(notify)
       clear := (() => _clear(o))
       guard(o, () => {
-        let v = hold(root, callback)
+        let v = callback()
         _done(o)
-        hold(root, () => effect(v))
-        _ready(o, false)
+        // The capture or the effect can stop the watch.
+        if live.contents {
+          effect(v)
+        }
+        if live.contents {
+          // The watch does not hear its own writes through a computed value.
+          refresh(root)
+          _ready(o, false)
+        }
       })
       root.observer = previous
     }
     // First registration: effect not called
-    let previous = root.observer
-    let o = observe_(notify)
-    clear := (() => _clear(o))
-    guard(o, () => {
-      ignore(hold(root, callback))
-      _ready(o, false)
+    batch(root, () => {
+      let previous = root.observer
+      let o = observe_(notify)
+      clear := (() => _clear(o))
+      guard(o, () => {
+        ignore(callback())
+        _ready(o, false)
+      })
+      root.observer = previous
     })
-    root.observer = previous
-    () => clear.contents()
-  }
-
-let makeBatch = (root: root) =>
-  (callback: unit => unit) => {
-    if root.lock {
-      callback()
-    } else {
-      hold(root, callback)
-      flush(root)
+    () => {
+      live := false
+      clear.contents()
     }
   }
+
+let makeBatch = (root: root) => (callback: unit => unit) => batch(root, callback)
 
 let orphanError = "Cannot modify or access the value of an orphan computation. See https://tiliajs.dev/errors#orphan"
 
@@ -1040,7 +1150,8 @@ let make = (~gc=defaultGc): tilia => {
   }
   let root = {
     observer: Undefined,
-    expired: Set.make(),
+    expired: [],
+    stale: [],
     lock: false,
     gc,
     error: Undefined,

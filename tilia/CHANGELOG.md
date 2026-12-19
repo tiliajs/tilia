@@ -2,6 +2,15 @@
 
 tilia and @tilia/react.
 
+- 2026-12-20 **6.0.6**
+  - Change the order of observers: those that read a computed run after those that read the changed value directly.
+  - Fix a `watch` that ran again after its own write through a computed. An effect that relied on this loop now runs once.
+  - Fix observers that stopped, or missed a change, after a throw in a computed, an observer or a `batch`.
+  - Fix an observer that ran after its end, or ran with an old computed value.
+  - Fix a value lost when it replaces a computed in a `batch`.
+  - Fix readers of `Object.keys` that missed a deleted key, a new computed, a new `undefined` or a key like `toString`.
+  - Fix `list.push(undefined)`, and readers of the entries that a shorter `list.length` removes.
+  - Add an error when observers wake each other without end, and throw errors that are not objects, like a string.
 - 2026-12-06 **6.0.5**
   - Fix notifications blocked after a `leaf` or `useTilia` render that did not end.
 - 2026-12-03 **6.0.4**
