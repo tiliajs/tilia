@@ -736,6 +736,10 @@ let connect = (
         } else {
           confirmed(entry)
           addRejection(~seq=entry.seq, conflict(change, remoteValue))
+          // In every list, also when the answer that brought the row is too old to
+          // show: else `retry` starts from the refused edit, and finds no edit in it.
+          binding.changed([remoteValue])
+          joinRegistry(remoteValue)->ignore
           remoteValue
         }
       }

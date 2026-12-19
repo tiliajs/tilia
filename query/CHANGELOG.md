@@ -19,6 +19,8 @@
     now imports only `tilia`.
   - Fix a view that did not show what a merge changed in a pending write.
   - Fix a view of `status.rejected` that could read the list while it changed.
+  - Fix a list that did not show an edit after its answer aged to `local`.
+  - Fix a `retry` that could lose the write after a late answer.
 - 2026-12-11 **0.2.0**
   - Add a rejection `kind`, `"refused"` or `"invalid"`. An invalid write cannot be retried.
 - 2026-10-16 **0.1.1**

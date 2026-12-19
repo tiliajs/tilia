@@ -235,15 +235,7 @@ function make(param) {
   };
   let match = param.connect(binding);
   let source = match[0];
-  let loaded = (entry, values, claim) => {
-    if (claim === "fresh") {
-      entry.refreshedAt = now();
-    }
-    values.forEach(value => {
-      itemById[id(value)] = value;
-    });
-    let ids = values.map(id);
-    idsByKey[entry.key] = ids;
+  let show = (entry, claim) => {
     let build = () => {
       let values = [];
       let ids = idsByKey[entry.key];
@@ -265,6 +257,16 @@ function make(param) {
       claim: claim,
       data: Tilia.computed(build)
     };
+  };
+  let loaded = (entry, values, claim) => {
+    if (claim === "fresh") {
+      entry.refreshedAt = now();
+    }
+    values.forEach(value => {
+      itemById[id(value)] = value;
+    });
+    idsByKey[entry.key] = values.map(id);
+    show(entry, claim);
   };
   let fetch = makeFind(schema, source, loaded, results, reportError);
   let getEntry = makeGetEntry(schema, entry => fetch(entry), entries, results);
@@ -332,12 +334,7 @@ function make(param) {
           return;
         case "fresh" :
           if (entry.refreshedAt < freshLimit) {
-            results[entry.key] = {
-              state: "loaded",
-              claim: "local",
-              data: match$2.data
-            };
-            return;
+            return show(entry, "local");
           } else {
             return;
           }

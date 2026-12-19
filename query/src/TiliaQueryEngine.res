@@ -328,17 +328,7 @@ let make = ({schema, expiry, onError, connect}: config<'query, 'a, 'store>) => {
   // binding while its own constructor is still running.
   let (source, store) = connect(binding)
 
-  // A · the answer becomes the query's result. Everything the store had to
-  // do with these values it did before handing them over.
-  let loaded = (entry, values, claim) => {
-    if claim === Fresh {
-      entry.refreshedAt = now()
-    }
-    values->Array.forEach(value => {
-      itemById->Dict.set(id(value), value)
-    })
-    let ids = values->Array.map(id)
-    idsByKey->Dict.set(entry.key, ids)
+  let show = (entry, claim) => {
     // Rebuild when the id list or any listed item changes.
     let build = () => {
       let values = []
@@ -356,6 +346,19 @@ let make = ({schema, expiry, onError, connect}: config<'query, 'a, 'store>) => {
       sort(entry.query)(values)
     }
     results->Dict.set(entry.key, Loaded({claim, data: Tilia.computed(build)}))
+  }
+
+  // A · the answer becomes the query's result. Everything the store had to
+  // do with these values it did before handing them over.
+  let loaded = (entry, values, claim) => {
+    if claim === Fresh {
+      entry.refreshedAt = now()
+    }
+    values->Array.forEach(value => {
+      itemById->Dict.set(id(value), value)
+    })
+    idsByKey->Dict.set(entry.key, values->Array.map(id))
+    show(entry, claim)
   }
 
   let fetch = makeFind(~schema, source, loaded, results, reportError)
@@ -418,9 +421,10 @@ let make = ({schema, expiry, onError, connect}: config<'query, 'a, 'store>) => {
         }
         if entry.state === LoadedRemote {
           switch getResult(results, entry) {
-          | Loaded({data, claim: Fresh}) =>
+          | Loaded({claim: Fresh}) =>
+            // Built again: the `data` read here is an array that hears no change.
             if entry.refreshedAt < freshLimit {
-              results->Dict.set(entry.key, Loaded({data, claim: Local}))
+              show(entry, Local)
             }
           | _ => ()
           }

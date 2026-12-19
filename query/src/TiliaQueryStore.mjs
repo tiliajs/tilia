@@ -647,6 +647,8 @@ function connect(param, binding) {
         }
         confirmed(entry);
         addRejection(entry.seq, conflict(change, remoteValue));
+        binding.changed([remoteValue]);
+        joinRegistry(remoteValue);
         return remoteValue;
       }
       confirmed(entry);

@@ -75,6 +75,23 @@ Feature: Language training app
       | cat.es | cat     | gato        | 0    |
       | dog.es | dog     | perro       | 0    |
 
+  # With no network, an answer ages to "local". The list still hears each edit.
+
+  Scenario: an edit shows in a deck that is offline since a minute
+    When I open the "Spanish" deck
+    And time passes
+    And I go "offline"
+    And 60 seconds pass
+    And tick is called
+    And I upsert
+      | id      | deck    | english | translation | seen |
+      | rain.es | spanish | rain    | lluvia      | 0    |
+    Then I should see "local" loaded with data
+      | id      | english | translation | seen |
+      | cat.es  | cat     | gato        | 0    |
+      | dog.es  | dog     | perro       | 0    |
+      | rain.es | rain    | lluvia      | 0    |
+
   Scenario: go offline while a fetch is in flight
     When I open the "Spanish" deck
     Then I should see loading
@@ -1604,6 +1621,35 @@ Feature: Language training app
       | id     | english | translation | seen |
       | cat.es | cat     | gato        | 0    |
       | dog.es | dog     | perro       | 0    |
+
+  # The screen does not take the late answer, but it refuses the edit. The edit
+  # sent again must not start from itself: the next answer would take its place.
+
+  Scenario: an edit that a late answer refused is sent again
+    Given the app merges by member and ignores "version"
+    When I open the "Spanish" deck
+    And time passes
+    And 35 seconds pass
+    And tick is called
+    And the remote push is unavailable
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | minino      | 0    |
+    And 35 seconds pass
+    And tick is called
+    And the superseded fetch delivers
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | el gato     | 0    |
+    Then status should have 1 rejected
+    When I retry the rejection for "cat.es"
+    And the subscription changes
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | el gato     | 0    |
+    And the remote push recovers
+    And tick is called
+    Then remote should have
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | minino      | 0    |
 
   Scenario: going offline does not end a live query
     When the remote supports live queries
