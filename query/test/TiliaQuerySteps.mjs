@@ -617,6 +617,32 @@ Vitest$1.Given("an {string} training app", (param, status) => {
     Vitest.expect(kind).toBe(expected);
   });
   step("I discard the rejection for {string}", id => store.contents.discard(findRejection(id)));
+  let holes = {
+    contents: 0
+  };
+  let redraws = {
+    contents: 0
+  };
+  step("I watch the rejections", () => {
+    Tilia.observe(() => {
+      let list = store.contents.status.rejected;
+      redraws.contents = redraws.contents + 1 | 0;
+      let ids = new Set();
+      for (let i = 0, i_finish = list.length; i < i_finish; ++i) {
+        Stdlib_Option.forEach(list[i], rejection => {
+          ids.add(rejectionId(rejection));
+        });
+      }
+      if (ids.size !== list.length) {
+        holes.contents = holes.contents + 1 | 0;
+        return;
+      }
+    });
+  });
+  step("every list of rejections seen should be whole", () => {
+    Vitest.expect(redraws.contents).toBeGreaterThan(1.0);
+    Vitest.expect(holes.contents).toBe(0);
+  });
   step("merge calls are cleared", () => {
     merge.calls.splice(0, merge.calls.length);
   });

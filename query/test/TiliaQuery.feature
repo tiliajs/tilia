@@ -1203,6 +1203,31 @@ Feature: Language training app
       | cat.es | spanish | CAT     | gato        | 4    |
     Then the retried rejection should still show english "cat"
 
+  # A view redraws on the list itself. It must never meet a half made one.
+
+  Scenario: a view of the rejections never sees a list half made
+    When I open the "Spanish" deck
+    And time passes
+    And I go "offline"
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 1    |
+      | dog.es | spanish | dog     | perro       | 1    |
+    And the merge rejects remote values
+    And I watch the rejections
+    And the subscription changes
+      | id     | deck    | english | translation | seen |
+      | dog.es | spanish | dog     | perro       | 2    |
+    And the subscription changes
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 2    |
+    Then status rejections should be in order
+      | id     |
+      | cat.es |
+      | dog.es |
+    When I discard the rejection for "cat.es"
+    Then every list of rejections seen should be whole
+
   # A rejection holds work the person has not decided about yet. It outlives
   # the process like the outbox does, until `retry` or `discard` settles it.
 

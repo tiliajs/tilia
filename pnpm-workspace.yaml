@@ -3,6 +3,7 @@ packages:
   - query
   - react
   - claims-app-ts
+  - pwa-app-ts
   - todo-app-ts
   - docs
   - performance

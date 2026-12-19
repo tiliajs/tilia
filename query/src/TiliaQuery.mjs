@@ -58,10 +58,7 @@ function make$1(param) {
   let now = param.now;
   let expiry = param.expiry;
   let store = param.store;
-  let expiry$1 = expiry !== undefined ? expiry : ({
-      refresh: 30000.0,
-      memory: 300000.0
-    });
+  let expiry$1 = expiry !== undefined ? expiry : TiliaQueryEngine._expiry;
   let now$1 = now !== undefined ? now : _now;
   let key$1 = key !== undefined ? key : TiliaQuerySchema.sortedStringify;
   let sort$1 = sort !== undefined ? sort : _no_sort;

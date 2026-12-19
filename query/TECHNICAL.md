@@ -454,6 +454,65 @@ sequence of the write it refused. A replacement or a clear rewrites or
 deletes that entry, so only `retry`, `discard` or a new write removes it. Boot
 reads the entries back into `status.rejected` in sequence order.
 
+## One store for every tab
+
+`@tilia/query/worker` puts a wire in the engine/store seam. The worker runs
+`make` with the store of the app, unchanged. A page runs the same engine over a
+store that only asks, so the engine still does not know where an answer comes
+from.
+
+Worker to page:
+
+- The answer of a query, each time the result of the worker is replaced.
+- Every row the store writes through its `binding`, to every page. The engine
+  of the page decides whether one of its queries lists it.
+- `status`, the connectivity, and failures.
+
+Messages are JSON text: a row is a reactive proxy, which a structured clone
+refuses. What one event causes travels as one message and is applied in one
+batch.
+
+The worker owns freshness. A page reads a `fresh` answer as `live` and does not
+refresh it. When the worker lowers the claim, the page ends its find, and its
+next heartbeat asks again.
+
+### Writes
+
+A page places its write at once and keeps it until the worker answers `Stored`.
+Until then:
+
+- the write stands over each answer, as the outbox does over a snapshot;
+- what the worker says about that row is put aside, and applied after `Stored`;
+- `status.pending` counts it;
+- it is sent again if the worker stops. Sent twice, it has the same effect.
+
+`Stored` says that the worker took the write, not that the disk has it. A worker
+that stops in the few milliseconds between loses it, as a page that closes does.
+
+A write carries the row its page showed. If the worker holds a newer one, only
+the members the person changed are taken. If it holds none, because it has just
+started, that row becomes the base, so an edit does not pass for a create. A row
+edited in place has no base, and its value is taken whole.
+
+### Life
+
+- A page that closes says nothing. The worker forgets one that it has not heard
+  for `expiry.memory`. A page that only slept is told so, and asks again.
+- The browser can stop a worker and tells nobody. A heartbeat with no answer
+  since the last one starts another.
+- A worker takes a Web Lock on the name of its store from the one that has it,
+  and only then reads the outbox. The old worker disposes its store and passes
+  the writes of its pages to the new one over a `BroadcastChannel`. A write in
+  flight at that moment can be sent by both.
+
+### The Vite plugin
+
+`src/vite.js` gives the page `virtual:tilia-query`. It is the configuration of
+the app, or that configuration with `shared` as its store. The file of the
+worker is written to `node_modules/.tilia-query`, because Vite bundles a worker
+from a path. `sw.js` is written after the build, from the files in the output
+folder, and its cache is named by the hash of their content.
+
 ## Local purge
 
 The store owns `expiry.local`, defaulting to 30 days. Purge runs on the first
@@ -500,7 +559,8 @@ application and query engine share one Tilia instance and reactive context.
 
 ## Hand-written type declarations
 
-`src/index.d.ts` and `src/indexeddb.d.ts` are written by hand. Nothing
+`src/index.d.ts`, `src/indexeddb.d.ts`, `src/worker.d.ts` and `src/vite.d.ts`
+are written by hand. Nothing
 generates them: `esbuild.js` copies each next to its bundle in `dist/`. A
 change to a `.resi` that touches the public surface has to be mirrored there.
 

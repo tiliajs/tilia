@@ -8,7 +8,8 @@
         "TiliaQuerySchema",
         "TiliaQueryEngine",
         "TiliaQueryStore",
-        "TiliaQueryIndexedDb"
+        "TiliaQueryIndexedDb",
+        "TiliaQueryWorker"
       ],
       "subdirs": false
     },

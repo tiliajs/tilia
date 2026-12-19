@@ -1,0 +1,5 @@
+{
+  "main": "../dist/vite.cjs",
+  "module": "../dist/vite.mjs",
+  "types": "../dist/vite.d.ts"
+}

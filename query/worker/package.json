@@ -1,0 +1,5 @@
+{
+  "main": "../dist/worker.cjs",
+  "module": "../dist/worker.mjs",
+  "types": "../dist/worker.d.ts"
+}

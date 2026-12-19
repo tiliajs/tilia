@@ -236,13 +236,6 @@ module Store = {
 
 let sortedStringify = TiliaQuerySchema.sortedStringify
 
-let _expiry: expiry = {
-  // 30 seconds
-  refresh: 30_000.0,
-  // 5 minutes
-  memory: 300_000.0,
-}
-
 let _now = () => Date.now()
 let _no_sort = _query => array => array
 
@@ -251,7 +244,7 @@ let make = (
 ) => {
   let expiry = switch expiry {
   | Some(expiry) => expiry
-  | None => _expiry
+  | None => TiliaQueryEngine._expiry
   }
   let now = switch now {
   | Some(now) => now

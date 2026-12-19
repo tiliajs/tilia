@@ -107,34 +107,42 @@ let Outcome = {};
 
 let Removal = {};
 
+function sameMember(a, b, name) {
+  return TiliaQuerySchema.sortedStringify(a[name]) === TiliaQuerySchema.sortedStringify(b[name]);
+}
+
+function memberNames(rows) {
+  return rows.flatMap(row => Object.keys(row));
+}
+
+function takeMembers(mine, theirs, names) {
+  names.forEach(name => {
+    if (sameMember(mine, theirs, name)) {
+      return;
+    }
+    let value = theirs[name];
+    if (value == null) {
+      if (value !== null) {
+        return TiliaQuerySchema.Dict.$$delete(mine, name);
+      }
+      mine[name] = null;
+      return;
+    } else {
+      mine[name] = value;
+      return;
+    }
+  });
+}
+
 function byMember(param) {
   let ignore = param.ignore;
   let ignore$1 = ignore !== undefined ? ignore : [];
-  let same = (a, b, name) => TiliaQuerySchema.sortedStringify(a[name]) === TiliaQuerySchema.sortedStringify(b[name]);
-  let take = (mine, theirs, names) => {
-    names.forEach(name => {
-      if (same(mine, theirs, name)) {
-        return;
-      }
-      let value = theirs[name];
-      if (value == null) {
-        if (value !== null) {
-          return TiliaQuerySchema.Dict.$$delete(mine, name);
-        }
-        mine[name] = null;
-        return;
-      } else {
-        mine[name] = value;
-        return;
-      }
-    });
-  };
   return (change, remote) => {
     switch (change.change) {
       case "clean" :
         return false;
       case "created" :
-        take(change.edited, remote, ignore$1);
+        takeMembers(change.edited, remote, ignore$1);
         return true;
       case "updated" :
         let edited = change.edited;
@@ -146,23 +154,23 @@ function byMember(param) {
           base,
           edited,
           remote
-        ].flatMap(prim => Object.keys(prim));
+        ].flatMap(row => Object.keys(row));
         let untouched = name => {
           if (ignore$1.includes(name)) {
             return true;
           } else {
-            return same(base, edited, name);
+            return sameMember(base, edited, name);
           }
         };
         let conflict = names.some(name => {
-          if (!untouched(name) && !same(base, remote, name)) {
-            return !same(edited, remote, name);
+          if (!untouched(name) && !sameMember(base, remote, name)) {
+            return !sameMember(edited, remote, name);
           } else {
             return false;
           }
         });
         if (!conflict) {
-          take(edited, remote, names.filter(untouched));
+          takeMembers(edited, remote, names.filter(untouched));
         }
         return !conflict;
       case "removed" :
@@ -418,9 +426,12 @@ function connect(param, binding) {
     rejectionSeq[rejectionId(rejection)] = seq;
     let i = status.rejected.findIndex(value => seqOf(value) > seq);
     if (i !== -1) {
-      status.rejected.splice(i, 0, rejection);
+      return Tilia.batch(() => {
+        status.rejected.splice(i, 0, rejection);
+      });
     } else {
       status.rejected.push(rejection);
+      return;
     }
   };
   let addRejection = (seq, rejection) => {
@@ -440,7 +451,9 @@ function connect(param, binding) {
   let dropRejection = rid => {
     let i = status.rejected.findIndex(value => rejectionId(value) === rid);
     if (i !== -1) {
-      status.rejected.splice(i, 1);
+      Tilia.batch(() => {
+        status.rejected.splice(i, 1);
+      });
       TiliaQuerySchema.Dict.$$delete(rejectionSeq, rid);
       persist.set(rejectionTag, rid, undefined);
       return true;
@@ -1376,6 +1389,9 @@ export {
   parseRecord,
   Outcome,
   Removal,
+  sameMember,
+  memberNames,
+  takeMembers,
   byMember,
   online,
   asRemote,

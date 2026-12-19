@@ -11,15 +11,19 @@ If prose differs, follow:
 - TypeScript root API: `src/index.d.ts`
 - ReScript root API: `src/TiliaQuery.resi`
 - TypeScript IndexedDB API: `src/indexeddb.d.ts`
+- TypeScript worker API: `src/worker.d.ts`
 - npm exports: `package.json`
 
 Installed package contracts:
 
 - `@tilia/query` types: `dist/index.d.ts`
 - `@tilia/query/indexeddb` types: `dist/indexeddb.d.ts`
+- `@tilia/query/worker` types: `dist/worker.d.ts`
+- `@tilia/query/vite` types: `dist/vite.d.ts`
 - ReScript: `src/TiliaQuery.resi`
 
-Package exports only `.`, `./indexeddb`, and `./package.json`.
+Package exports only `.`, `./indexeddb`, `./worker`, `./vite`,
+and `./package.json`.
 
 ## Default construction
 
@@ -156,6 +160,33 @@ onError?}): Kv`. It uses one object store with compound key `[tag,key]`,
 batches writes, and flushes writes before reads. Persistence errors are
 reported to its own `onError`; failed reads answer empty and writes drop.
 
+## PWA: one switch, one store for every tab
+
+With Vite, use the plugin. It generates the shared worker, `sw.js` and the
+manifest when `pwa` is true, and nothing when it is false.
+
+```ts
+// vite.config.ts
+import { tiliaQuery } from "@tilia/query/vite";
+plugins: [tiliaQuery({ setup: "./src/setup.ts", name: "cards", pwa: mode === "pwa", manifest })]
+// src/setup.ts, also imported by the worker: no document, no localStorage
+export const setup: Config<T, Q, Store<T>> = { id, matches, store: Store.make({...}) };
+// page
+import { setup } from "virtual:tilia-query"; // tsconfig paths: ["./src/setup.ts"]
+const [query, store] = make(setup);
+setInterval(query.tick, 15_000);
+addEventListener("tilia-query:replaced", askToReload); // a new version took over
+```
+
+- `name`: one per store of the origin, the same in every version of the app.
+- `query` and `store` behave as without a worker; a write shows at once.
+- Do not reload on `replaced` without asking if the person can be writing.
+
+Without Vite, `@tilia/query/worker`: `serve(setup, name)` in a `SharedWorker`
+returns its heartbeat (`setInterval(serve(setup, "cards"), 15_000)`);
+`shared(start, replaced?)` in the page is a `StoreFactory`. Page and worker both
+need their own tick. Guide: `docs/pwa.md`.
+
 ## Advanced custom channels
 
 Use `Store.custom({remote, persist?, lookup?, merge?, expiry?})` for a
@@ -191,5 +222,6 @@ complete answer.
 - `README.md`: default-first usage and IndexedDB
 - `TECHNICAL.md`: engine/store seam, claims, channels, outbox, rejections,
   registry, and purge
+- `docs/pwa.md`: make a PWA
 - `docs/vision.md`: intent
 - `../tilia/llms.txt`: Tilia reactive core

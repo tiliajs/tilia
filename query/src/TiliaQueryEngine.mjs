@@ -392,7 +392,13 @@ function make(param) {
   ];
 }
 
+let _expiry = {
+  refresh: 30000.0,
+  memory: 300000.0
+};
+
 export {
+  _expiry,
   observedKeys,
   getResult,
   makeFind,

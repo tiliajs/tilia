@@ -19,6 +19,13 @@ type expiry = {
   memory: float,
 }
 
+let _expiry: expiry = {
+  // 30 seconds
+  refresh: 30_000.0,
+  // 5 minutes
+  memory: 300_000.0,
+}
+
 /**
  * What the store may do to the engine's rows. `item` is a getter, not the
  * dict: the object it hands back *is* the live one, so merging in place

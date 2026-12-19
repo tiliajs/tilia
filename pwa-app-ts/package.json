@@ -1,0 +1,23 @@
+{
+  "name": "pwa-app-ts",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "dev:pwa": "vite --mode pwa",
+    "build": "tsc --noEmit && vite build",
+    "build:pwa": "tsc --noEmit && vite build --mode pwa",
+    "preview": "vite preview",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@tilia/query": "workspace:^",
+    "tilia": "workspace:^"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "~5.8.3",
+    "vite": "^6.3.5"
+  }
+}

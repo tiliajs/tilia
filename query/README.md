@@ -24,6 +24,8 @@ The package exports:
 
 - `@tilia/query` — `make`, `Store`, types, and `sortedStringify`
 - `@tilia/query/indexeddb` — an IndexedDB-backed `Kv`
+- `@tilia/query/vite` — a Vite plugin that makes a PWA of the app
+- `@tilia/query/worker` — what it uses: one store for every tab
 
 ## Quick start
 
@@ -268,6 +270,32 @@ Because `Kv` is command-only, failed reads answer with nothing and failed
 writes are dropped; decide at the application boundary whether to alert,
 log, or disable offline behavior.
 
+## Make a PWA
+
+A PWA opens with no network. With Vite, it is one switch:
+
+```typescript
+// vite.config.ts
+import { tiliaQuery } from "@tilia/query/vite";
+
+plugins: [tiliaQuery({ setup: "./src/setup.ts", name: "todos", pwa: true, manifest })];
+```
+
+```typescript
+// The page. `setup` is your configuration, with its store in a worker.
+import { setup } from "virtual:tilia-query";
+
+const [query, store] = make(setup);
+```
+
+The build gets a service worker that keeps the files of the app, a manifest, and
+a `SharedWorker` that runs one store for every tab. With the store in the page,
+two tabs that come back online can send the same stored write twice. `query` and
+`store` do not change, and with `pwa: false` nothing is generated.
+
+[docs/pwa.md](docs/pwa.md) is the guide, and [pwa-app-ts](../pwa-app-ts) an app
+to copy.
+
 ## Expiry and heartbeat
 
 Expiry is intentionally split between the engine and the store:
@@ -371,6 +399,7 @@ unchanged. Use plain data: no functions, cycles, class identity,
 
 - [TECHNICAL.md](TECHNICAL.md) — engine/store boundary, claims, outbox,
   rejections, live sources, and purge
+- [docs/pwa.md](docs/pwa.md) — make a PWA
 - [docs/vision.md](docs/vision.md) — intent and product direction
 - [llms.txt](llms.txt) — compact contract guide for coding assistants
 - [tiliajs.dev/query](https://tiliajs.dev/query) — published documentation

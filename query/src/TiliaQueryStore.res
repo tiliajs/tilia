@@ -274,6 +274,24 @@ type byMember = {ignore?: array<string>}
 
 external members: 'a => dict<JSON.t> = "%identity"
 
+let sameMember = (a, b, name) =>
+  sortedStringify(members(a)->Dict.get(name)) === sortedStringify(members(b)->Dict.get(name))
+
+/** Every member name of these rows. */
+let memberNames = rows => rows->Array.flatMap(row => members(row)->Dict.keys)
+
+/** Write the members named, as `theirs` has them, into `mine`. */
+let takeMembers = (mine, theirs, names) =>
+  names->Array.forEach(name =>
+    if !sameMember(mine, theirs, name) {
+      switch members(theirs)->Dict.get(name) {
+      | Value(value) => members(mine)->Dict.set(name, value)
+      | Null => members(mine)->Dict.set(name, JSON.Null)
+      | Undefined => members(mine)->Dict.delete(name)
+      }
+    }
+  )
+
 /**
  * The three-way merge, member by member, and what `merge` defaults to. A
  * member the person did not edit takes the remote value; an edit stands while
@@ -284,46 +302,30 @@ let byMember = ({?ignore}: byMember) => {
   | Some(ignore) => ignore
   | None => []
   }
-  let same = (a, b, name) =>
-    sortedStringify(a->Dict.get(name)) === sortedStringify(b->Dict.get(name))
-  let take = (mine, theirs, names) =>
-    names->Array.forEach(name =>
-      if !same(mine, theirs, name) {
-        switch theirs->Dict.get(name) {
-        | Value(value) => mine->Dict.set(name, value)
-        | Null => mine->Dict.set(name, JSON.Null)
-        | Undefined => mine->Dict.delete(name)
-        }
-      }
-    )
-  (~change: change<'a>, ~remote: 'a) => {
-    let theirs = members(remote)
+  (~change: change<'a>, ~remote: 'a) =>
     switch change {
     | Clean(_) => false
     | Removed(_) => true
     | Created({edited}) =>
-      take(members(edited), theirs, ignore)
+      takeMembers(edited, remote, ignore)
       true
     // Edited in place: what the row was is gone, and every member would pass
     // for one the person left alone.
     | Updated({base, edited}) if base === edited => false
     | Updated({base, edited}) =>
-      let base = members(base)
-      let mine = members(edited)
-      let names = [base, mine, theirs]->Array.flatMap(Dict.keys)
-      let untouched = name => ignore->Array.includes(name) || same(base, mine, name)
+      let names = memberNames([base, edited, remote])
+      let untouched = name => ignore->Array.includes(name) || sameMember(base, edited, name)
       // Every member is checked before one is written: a merge that declines
       // must leave the edit as the person made it.
       let conflict =
         names->Array.some(name =>
-          !untouched(name) && !same(base, theirs, name) && !same(mine, theirs, name)
+          !untouched(name) && !sameMember(base, remote, name) && !sameMember(edited, remote, name)
         )
       if !conflict {
-        take(mine, theirs, names->Array.filter(untouched))
+        takeMembers(edited, remote, names->Array.filter(untouched))
       }
       !conflict
     }
-  }
 }
 
 /** Configuration for `connect`. */
@@ -599,7 +601,9 @@ let connect = (
     rejectionSeq->Dict.set(rejectionId(rejection), seq)
     switch status.rejected->Array.findIndex(value => seqOf(value) > seq) {
     | -1 => status.rejected->Array.push(rejection)
-    | i => status.rejected->Array.splice(~start=i, ~remove=0, ~insert=[rejection])
+    // One change for a view: between two moves, the list holds a row twice.
+    | i =>
+      Tilia.batch(() => status.rejected->Array.splice(~start=i, ~remove=0, ~insert=[rejection]))
     }
   }
 
@@ -625,7 +629,7 @@ let connect = (
     switch status.rejected->Array.findIndex(value => rejectionId(value) === rid) {
     | -1 => false
     | i =>
-      status.rejected->Array.splice(~start=i, ~remove=1, ~insert=[])
+      Tilia.batch(() => status.rejected->Array.splice(~start=i, ~remove=1, ~insert=[]))
       rejectionSeq->Dict.delete(rid)
       persist.set(~tag=rejectionTag, ~key=rid, None)
       true

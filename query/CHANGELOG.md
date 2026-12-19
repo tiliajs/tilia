@@ -9,7 +9,12 @@
   - Add the `remote` row to conflict rejections.
   - Record a conflict when the merge does not change the write, instead of
     sending it again at each tick. **Breaking**
+  - Add `@tilia/query/vite`: one switch makes a PWA of the app, with a service
+    worker, a manifest, and one store for every tab.
+  - Add `@tilia/query/worker`, which the plugin uses: `serve` in a `SharedWorker`
+    and `shared` in the page.
   - Fix a view that did not show what a merge changed in a pending write.
+  - Fix a view of `status.rejected` that could read the list while it changed.
 - 2026-12-11 **0.2.0**
   - Add a rejection `kind`, `"refused"` or `"invalid"`. An invalid write cannot be retried.
 - 2026-10-16 **0.1.1**

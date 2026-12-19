@@ -25,6 +25,20 @@ function tiliaRoot() {
   };
 }
 
+// The worker entry runs the engine of the root bundle, not a copy of it. By its
+// file: a package cannot import itself by name without an exports map.
+function queryRoot(file) {
+  return {
+    name: "query-root",
+    setup(build) {
+      build.onResolve({ filter: /^\.\/TiliaQuery\.mjs$/ }, () => ({
+        path: file,
+        external: true,
+      }));
+    },
+  };
+}
+
 const shared = {
   bundle: true,
   sourcemap: true,
@@ -48,19 +62,38 @@ const entries = [
     types: "./src/indexeddb.d.ts",
     plugins: [nodeExternalsPlugin()],
   },
+  {
+    entry: "src/worker.js",
+    out: "dist/worker",
+    types: "./src/worker.d.ts",
+    plugins: [tiliaRoot(), nodeExternalsPlugin()],
+    root: "./index",
+  },
+  {
+    entry: "src/vite.js",
+    out: "dist/vite",
+    types: "./src/vite.d.ts",
+    platform: "node",
+    plugins: [],
+  },
 ];
 
 Promise.all(
-  entries.flatMap(({ entry, out, types, plugins }) => {
-    const build = {
-      ...shared,
-      entryPoints: [entry],
-      plugins: [...plugins, copyFile(types, `${out}.d.ts`)],
-    };
-    return [
-      esbuild.build({ ...build, format: "cjs", outfile: `${out}.cjs` }),
-      esbuild.build({ ...build, format: "esm", outfile: `${out}.mjs` }),
-    ];
+  entries.flatMap(({ entry, out, types, plugins, root, platform }) => {
+    const bundle = (format, extension) =>
+      esbuild.build({
+        ...shared,
+        platform,
+        format,
+        entryPoints: [entry],
+        outfile: `${out}.${extension}`,
+        plugins: [
+          ...(root ? [queryRoot(`${root}.${extension}`)] : []),
+          ...plugins,
+          copyFile(types, `${out}.d.ts`),
+        ],
+      });
+    return [bundle("cjs", "cjs"), bundle("esm", "mjs")];
   })
 ).catch((e) => {
   console.log(e);

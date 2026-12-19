@@ -587,6 +587,27 @@ given1("an {string} training app", ({step}, status: string) => {
     store.contents.discard(findRejection(id))
   )
 
+  let holes = ref(0)
+  let redraws = ref(0)
+  step("I watch the rejections", () =>
+    Tilia.observe(() => {
+      let list = store.contents.status.rejected
+      redraws := redraws.contents + 1
+      let ids = Set.make()
+      for i in 0 to list->Array.length - 1 {
+        list->Array.get(i)->Option.forEach(rejection => ids->Set.add(rejectionId(rejection)))
+      }
+      // A row missing, or the same one twice.
+      if ids->Set.size !== list->Array.length {
+        holes := holes.contents + 1
+      }
+    })->ignore
+  )
+  step("every list of rejections seen should be whole", () => {
+    expect(redraws.contents).toBeGreaterThan(1.0)
+    expect(holes.contents).toBe(0)
+  })
+
   step("merge calls are cleared", () =>
     merge.calls->Array.splice(~start=0, ~remove=merge.calls->Array.length, ~insert=[])->ignore
   )

@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+    <title>Cards</title>
+    <style>
+      body { font: 1rem/1.5 system-ui; max-width: 32rem; margin: 2rem auto; padding: 0 1rem; }
+      li { display: flex; gap: 1rem; padding: 0.25rem 0; }
+      li span { flex: 1; }
+      #old { background: #ffe9a8; padding: 0.5rem 1rem; }
+    </style>
+  </head>
+  <body>
+    <p id="old" hidden>A new version is ready. <button>Reload</button></p>
+    <h1>Cards</h1>
+    <ul id="cards"></ul>
+    <form id="add"><input name="front" placeholder="New card" required /> <button>Add</button></form>
+    <p id="status"></p>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
