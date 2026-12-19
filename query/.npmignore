@@ -16,8 +16,9 @@
 !worker/package.json
 !vite/package.json
 
-# Include AI/coding-assistant docs
+# Include AI/coding-assistant docs, and the guide they point to
 !llms.txt
+!docs/pwa.md
 
 # The README links to the changelog
 !CHANGELOG.md

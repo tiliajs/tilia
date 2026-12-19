@@ -166,9 +166,6 @@ importers:
       esbuild:
         specifier: ^0.25.5
         version: 0.25.12
-      esbuild-node-externals:
-        specifier: ^1.18.0
-        version: 1.20.1(esbuild@0.25.12)
       rescript:
         specifier: ^12.2.0
         version: 12.2.0

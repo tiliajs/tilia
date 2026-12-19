@@ -49,7 +49,6 @@
     "@rescript/runtime": "^12.0.0",
     "clean-package": "^2.2.0",
     "esbuild": "^0.25.5",
-    "esbuild-node-externals": "^1.18.0",
     "rescript": "^12.2.0",
     "vitest": "^1.0.0"
   },

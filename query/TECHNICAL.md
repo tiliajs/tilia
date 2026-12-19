@@ -553,7 +553,12 @@ indexes.
 
 ## Runtime output
 
-The compiled root module imports `tilia` and no ReScript runtime helper.
+The root bundle imports `tilia` and nothing else. The worker bundle also
+imports the root bundle, the IndexedDB bundle imports nothing, and the Vite
+plugin imports only Node modules. Each bundle holds its own copy of the ReScript
+runtime helpers it uses: they are pure functions with no state, so two copies
+work together. The build fails when a bundle imports anything else.
+
 Bundle rewriting points the generated Tilia import at the package root so the
 application and query engine share one Tilia instance and reactive context.
 

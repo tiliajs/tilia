@@ -6,6 +6,8 @@
   - Merge member by member when the app gives no `merge`: a refresh keeps a
     pending edit of another member. Also exported as `Store.byMember({ignore})`.
     **Breaking**
+  - Keep a pending remove through a refresh when the app gives no `merge`,
+    instead of recording a `removeConflict`. **Breaking**
   - Add the `remote` row to conflict rejections.
   - Record a conflict when the merge does not change the write, instead of
     sending it again at each tick. **Breaking**
@@ -13,6 +15,8 @@
     worker, a manifest, and one store for every tab.
   - Add `@tilia/query/worker`, which the plugin uses: `serve` in a `SharedWorker`
     and `shared` in the page.
+  - Fix an import of `@rescript/runtime`, which the package did not install: it
+    now imports only `tilia`.
   - Fix a view that did not show what a merge changed in a pending write.
   - Fix a view of `status.rejected` that could read the list while it changed.
 - 2026-12-11 **0.2.0**
