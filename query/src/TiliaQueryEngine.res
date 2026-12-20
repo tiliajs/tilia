@@ -34,13 +34,20 @@ let _expiry: expiry = {
  *
  * `place` keeps a row whether or not a query lists it — an optimistic write
  * stands on its own. `changed` is remote truth, and keeps a row only while
- * some in-memory query matches it.
+ * some in-memory query matches it. `clear` forgets every query and every row:
+ * a view that still reads a query asks it again.
  */
 type binding<'a> = {
   item: string => option<'a>,
   changed: array<'a> => unit,
   removed: array<string> => unit,
   place: 'a => unit,
+  clear: unit => unit,
+  /** Keep the lists as they are now, for a transaction that can throw. The answer
+   puts them back, with the rows given as they were: none for a row that is new. */
+  remember: unit => Map.t<string, option<'a>> => unit,
+  /** The store is alone with its storage, as in the worker of an app. */
+  alone?: bool,
 }
 
 /**
@@ -267,30 +274,19 @@ let make = ({schema, expiry, onError, connect}: config<'query, 'a, 'store>) => {
   let entries: dict<entry<'query>> = Dict.make()
   let results: dict<loadable<array<'a>>> = Dict.make()->Tilia.tilia
 
-  // Which in-memory queries list this row. Whatever the store keeps beside
+  // Which in-memory queries list these rows. Whatever the store keeps beside
   // this walks its own dict: the linear-scan bet, applied twice.
-  let joinEntries = value => {
-    let vid = id(value)
-    let joined = ref(false)
+  let joinEntries = values =>
     entries->Dict.forEach(entry =>
-      if matches(entry.query, value) {
-        joined := true
-        switch idsByKey->Dict.get(entry.key) {
-        | Value(ids) if !(ids->Array.includes(vid)) =>
-          // Do not mutate in place: the value may be shared.
-          idsByKey->Dict.set(entry.key, ids->Array.concat([vid]))
-        | _ => ()
-        }
-      } else {
-        switch idsByKey->Dict.get(entry.key) {
-        | Value(ids) if ids->Array.includes(vid) =>
-          idsByKey->Dict.set(entry.key, ids->Array.filter(i => i !== vid))
-        | _ => ()
-        }
+      switch idsByKey->Dict.get(entry.key) {
+      | Value(ids) =>
+        // Do not mutate in place: the value may be shared.
+        relist(ids, values, id, matches(entry.query, _))->Option.forEach(ids =>
+          idsByKey->Dict.set(entry.key, ids)
+        )
+      | Null | Undefined => ()
       }
     )
-    joined.contents
-  }
 
   // The one way B+C reaches A's rows.
   let binding = {
@@ -299,26 +295,63 @@ let make = ({schema, expiry, onError, connect}: config<'query, 'a, 'store>) => {
       | Value(value) => Some(value)
       | Null | Undefined => None
       },
-    changed: values =>
-      values->Array.forEach(value => {
-        let vid = id(value)
-        itemById->Dict.set(vid, value)
-        if !joinEntries(value) {
-          itemById->Dict.delete(vid)
+    changed: values => {
+      values->Array.forEach(value =>
+        if entries->Dict.values->Array.some(entry => matches(entry.query, value)) {
+          itemById->Dict.set(id(value), value)
+        } else {
+          itemById->Dict.delete(id(value))
         }
-      }),
-    removed: ids =>
-      ids->Array.forEach(rid => {
-        itemById->Dict.delete(rid)
-        idsByKey->Dict.forEachWithKey((ids, key) =>
-          if ids->Array.includes(rid) {
-            idsByKey->Dict.set(key, ids->Array.filter(i => i !== rid))
-          }
-        )
-      }),
+      )
+      joinEntries(values)
+    },
+    removed: ids => {
+      let gone = Set.fromArray(ids)
+      ids->Array.forEach(rid => itemById->Dict.delete(rid))
+      idsByKey->Dict.forEachWithKey((ids, key) =>
+        if ids->Array.some(rid => gone->Set.has(rid)) {
+          idsByKey->Dict.set(key, ids->Array.filter(rid => !(gone->Set.has(rid))))
+        }
+      )
+    },
     place: value => {
       itemById->Dict.set(id(value), value)
-      joinEntries(value)->ignore
+      joinEntries([value])
+    },
+    clear: () => {
+      let closing = entries->Dict.values
+      // First, so a view that asks again gets a new entry.
+      entries->Dict.clear
+      closing->Array.forEach(entry => entry.close())
+      Tilia.batch(() => {
+        results->Dict.clear
+        idsByKey->Dict.clear
+        itemById->Dict.clear
+      })
+    },
+    remember: () => {
+      let before = Map.fromArray(idsByKey->Dict.entries)
+      rows =>
+        Tilia.batch(() => {
+          rows->Map.forEachWithKey((row, rid) =>
+            switch row {
+            | Some(row) => itemById->Dict.set(rid, row)
+            | None => itemById->Dict.delete(rid)
+            }
+          )
+          idsByKey
+          ->Dict.entries
+          ->Array.forEach(((key, ids)) =>
+            idsByKey->Dict.set(
+              key,
+              switch before->Map.get(key) {
+              | Some(ids) => ids
+              // The transaction was the first to read it.
+              | None => ids->Array.filter(rid => rows->Map.get(rid) !== Some(None))
+              },
+            )
+          )
+        })
     },
   }
 
@@ -354,11 +387,14 @@ let make = ({schema, expiry, onError, connect}: config<'query, 'a, 'store>) => {
     if claim === Fresh {
       entry.refreshedAt = now()
     }
-    values->Array.forEach(value => {
-      itemById->Dict.set(id(value), value)
+    // One change: a view runs once, and one that throws stops nothing here.
+    Tilia.batch(() => {
+      values->Array.forEach(value => {
+        itemById->Dict.set(id(value), value)
+      })
+      idsByKey->Dict.set(entry.key, values->Array.map(id))
+      show(entry, claim)
     })
-    idsByKey->Dict.set(entry.key, values->Array.map(id))
-    show(entry, claim)
   }
 
   let fetch = makeFind(~schema, source, loaded, results, reportError)

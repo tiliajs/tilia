@@ -39,13 +39,17 @@ label: WriteChannel
 - `reject(id, message, kind?)` definitively refuses one operation. `kind` is
   `"refused"` (the default) when the rules say no, or `"invalid"` when the
   client sent something wrong; see [Rejection](api.html#rejection-type).
-- `retry()` ends the push without deciding any unanswered operation; they remain pending.
+- `retry()` ends the push without deciding any unanswered operation; they remain pending, and go again at the next [tick](api.html#tick) or with the next write. A later edit of such a row takes its place, and starts from the same row.
 - `fail(message)` definitively rejects every unanswered operation, as `"refused"`. Earlier answers stand.
 
 `set` and `conflict` match operations by `id(value)`, so the backend must
 preserve client ids. Per-operation callbacks answer only their matching
 operation; a successfully merged conflict leaves that operation unsettled
 for a later push.
+
+Each operation must get an answer. A row has one write out at a time: what the person does to it meanwhile waits, as its last state, and then starts from the row given to `set`. An operation that gets no answer holds its row until the app starts again. Other rows do not wait.
+
+When `reject` or `fail` refuses a write and a later edit of the row waits, no rejection is recorded: the later edit has the refused one in it, and gets its own answer.
 
 The first `retry()` or `fail()` closes the push. Every later callback on that
 channel, including a delayed per-operation answer, is ignored.

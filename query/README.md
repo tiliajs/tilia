@@ -9,7 +9,7 @@ synchronization. The shipped `Store.make` is the normal starting point: give
 it `find`, `upsert`, and `remove`, and it provides a write-through cache,
 ordered outbox, conflict handling, and local retention.
 
-> Status: `0.1.0`, API stabilizing. The authoritative contracts are
+> Status: `0.3.0`, API stabilizing. The authoritative contracts are
 > [`src/index.d.ts`](src/index.d.ts) and
 > [`src/TiliaQuery.resi`](src/TiliaQuery.resi). The IndexedDB export is
 > described by [`src/indexeddb.d.ts`](src/indexeddb.d.ts).
@@ -163,7 +163,7 @@ if (
 A weaker result never replaces a stronger one. For example, a late local
 answer cannot overwrite a fresh answer. `tick()` is the only operation that
 lowers a claim: an expired `"fresh"` result becomes `"local"` while its data
-remains visible.
+remains visible. `store.clear()` takes every answer back.
 
 If the first find fails with no data to retain, the read site receives
 `{ state: "noData", reason: { reason: "failed", message } }`. If data is
@@ -196,6 +196,23 @@ in-memory query through `matches`, and append to the outbox. While online,
 - `"transient"` says nothing about the operation, stops the sequence, and
   leaves it and all later operations pending for a later `tick()` or
   reconnect.
+
+Some writes mean one thing together, such as a place and the seat of its maker.
+Put them in a transaction:
+
+```typescript
+store.transaction(() => {
+  store.upsert(place);
+  store.upsert(seat);
+});
+```
+
+The views change once, and `push` gets both writes in one call. A read in the
+function sees the writes before it. If the function throws, nothing is written.
+It does not wait: await what it needs before. When the remote has not answered an
+older write of one of the rows, the transaction waits whole for that answer, and what
+is written after it waits too. The remote still answers each write alone, and
+`Store.make` still sends them one at a time.
 
 Backends must preserve client ids. Confirmations and conflicts are matched to
 upserts by `id(value)`.
@@ -259,7 +276,7 @@ const persist = indexedDb({
 ```
 
 It uses one object store with compound key `[tag, key]`. Rows, query records,
-outbox entries, and rejections share that keyspace under separate tags. Writes are
+outbox entries, rejections, and kept scopes share that keyspace under separate tags. Writes are
 batched into transactions, and reads flush queued writes first.
 
 If `persist` is omitted, the same store runs over `Store.memory()`. That
@@ -293,8 +310,31 @@ a `SharedWorker` that runs one store for every tab. With the store in the page,
 two tabs that come back online can send the same stored write twice. `query` and
 `store` do not change, and with `pwa: false` nothing is generated.
 
+With the store in a worker, a person can also keep a whole part of the data on the
+device. The app says which part a query asks in, and how it arrives:
+
+```typescript
+Store.make({
+  // ... here each todo is in a project
+  scopes: { scope: (filter) => filter.project, follow },
+});
+
+store.scopes?.keep("garden"); // absent when the store runs in the page
+```
+
 [docs/pwa.md](docs/pwa.md) is the guide, and [pwa-app-ts](../pwa-app-ts) an app
 to copy.
+
+## Sign out
+
+```typescript
+await store.clear();
+```
+
+It deletes the rows, the waiting writes and everything else the store holds, and
+rejects when storage can still hold something. Forget the session first, and leave
+the page after: an open view asks again at once. Read `store.status.pending` and
+warn the person before.
 
 ## Expiry and heartbeat
 
@@ -388,6 +428,7 @@ Store.make({
   lookup?,
   merge?,
   expiry?,
+  scopes?,
 })
 ```
 
@@ -398,7 +439,7 @@ unchanged. Use plain data: no functions, cycles, class identity,
 ## Going further
 
 - [TECHNICAL.md](TECHNICAL.md) — engine/store boundary, claims, outbox,
-  rejections, live sources, and purge
+  rejections, live sources, kept scopes, and purge
 - [docs/pwa.md](docs/pwa.md) — make a PWA
 - [docs/vision.md](docs/vision.md) — intent and product direction
 - [llms.txt](llms.txt) — compact contract guide for coding assistants

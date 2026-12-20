@@ -3,6 +3,7 @@
 import * as Stdlib_Dict from "@rescript/runtime/lib/es6/Stdlib_Dict.js";
 import * as Stdlib_Array from "@rescript/runtime/lib/es6/Stdlib_Array.js";
 import * as Stdlib_Option from "@rescript/runtime/lib/es6/Stdlib_Option.js";
+import * as Stdlib_JsError from "@rescript/runtime/lib/es6/Stdlib_JsError.js";
 
 let install = (function install(factory, keyRange) {
   globalThis.indexedDB = factory;
@@ -86,7 +87,7 @@ let keyRange = {
   })
 };
 
-function answering(produce) {
+function answering(asks, produce) {
   let request = {
     onsuccess: () => {},
     onerror: () => {},
@@ -94,7 +95,7 @@ function answering(produce) {
     result: undefined,
     error: new Error("not failed")
   };
-  later(() => {
+  asks.push(() => {
     request.result = produce();
     request.onsuccess();
   });
@@ -105,7 +106,9 @@ function make(failOpenOpt, param) {
   let failOpen = failOpenOpt !== undefined ? failOpenOpt : false;
   let control = {
     transactions: 0,
-    failing: false
+    writes: 0,
+    failing: false,
+    closed: false
   };
   let rows = {};
   let id = key => Stdlib_Option.getOr(JSON.stringify(key), "");
@@ -125,16 +128,43 @@ function make(failOpenOpt, param) {
       return false;
     }
   });
+  let queue = [];
+  let running = {
+    contents: false
+  };
+  let next = () => {
+    let job = queue.shift();
+    if (job !== undefined) {
+      running.contents = true;
+      return later(() => {
+        job();
+        next();
+      });
+    } else {
+      running.contents = false;
+      return;
+    }
+  };
   let database_objectStoreNames = {
     contains: param => true
   };
   let database_createObjectStore = (param, param$1) => {};
-  let database_transaction = (param, param$1) => {
+  let database_transaction = (param, mode) => {
+    if (control.closed) {
+      Stdlib_JsError.throwWithMessage("the database connection is closing");
+    }
     control.transactions = control.transactions + 1 | 0;
+    if (mode === "readwrite") {
+      control.writes = control.writes + 1 | 0;
+    }
     let writes = [];
+    let asks = [];
+    let aborted = {
+      contents: false
+    };
     let tx = {
       objectStore: param => ({
-        get: key => answering(() => {
+        get: key => answering(asks, () => {
           let row = rows[id(key)];
           if (row !== undefined) {
             return row;
@@ -142,8 +172,8 @@ function make(failOpenOpt, param) {
             return null;
           }
         }),
-        getAll: range => answering(() => matching(range).map(param => param[1])),
-        getAllKeys: range => answering(() => matching(range).map(param => {
+        getAll: range => answering(asks, () => matching(range).map(param => param[1])),
+        getAllKeys: range => answering(asks, () => matching(range).map(param => {
           let key = param[0];
           if (Array.isArray(key)) {
             return Stdlib_Array.filterMap(key, part => {
@@ -167,18 +197,35 @@ function make(failOpenOpt, param) {
           writes.push(() => Stdlib_Dict.$$delete(rows, id(key)));
         }
       }),
+      abort: () => {
+        aborted.contents = true;
+      },
       onerror: () => {},
       onabort: () => {},
       error: new Error("transaction aborted")
     };
-    later(() => {
-      if (control.failing) {
+    let answer = () => {
+      while (true) {
+        let ask = asks.shift();
+        if (ask === undefined) {
+          return;
+        }
+        ask();
+        continue;
+      };
+    };
+    queue.push(() => {
+      answer();
+      if (control.failing || aborted.contents) {
         return tx.onabort();
       } else {
         writes.forEach(write => write());
         return;
       }
     });
+    if (!running.contents) {
+      next();
+    }
     return tx;
   };
   let database = {

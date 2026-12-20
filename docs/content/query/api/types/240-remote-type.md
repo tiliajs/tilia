@@ -26,7 +26,7 @@ label: Remote
 
 - `online` is an application-owned reactive connectivity signal. Pending operations push only while it is true.
 - `fetch` answers one query through a [ReadChannel](api.html#read-channel-type), using `fresh` for a complete current answer or `live` when the source maintains it.
-- `push` receives an ordered batch of pending [Op](api.html#op-type) values and answers through a [WriteChannel](api.html#write-channel-type).
+- `push` receives an ordered batch of pending [Op](api.html#op-type) values, each with the `base` it started from, and answers through a [WriteChannel](api.html#write-channel-type).
 
 ```typescript
 // A remote for `Store.custom`: the app's connectivity signal, one fetch per

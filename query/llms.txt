@@ -41,6 +41,7 @@ const [query, store] = make<T, Q, Store<T>>({
     persist: indexedDb({name: "app"}),
     merge,
     expiry: {local: 2_592_000_000},
+    scopes: {scope, follow},      // what a person can keep whole; PWA only
   }),
   expiry: {refresh: 30_000, memory: 300_000},
   onError(query, message) {},
@@ -75,7 +76,8 @@ limits, or aggregates. Backend confirmations preserve client ids.
 ```
 
 Claim order is `partial < local < fresh`. Weaker answers never replace
-stronger answers. Only `tick()` weakens `fresh` to `local`.
+stronger answers. Only `tick()` weakens `fresh` to `local`; `clear` takes every
+answer back.
 
 - non-empty partial = renderable data
 - empty partial online = loading
@@ -96,16 +98,25 @@ Application API:
 ```ts
 store.upsert(value)
 store.remove(id)
+store.transaction(fn)           // sync fn: its writes go in one push
 store.receive.changed(values)
 store.receive.removed(ids)
 store.status.pending
 store.status.rejected
 store.retry(rejection)
 store.discard(rejection)
+store.scopes?.keep(scope)       // absent when the store runs in the page
+store.clear(): Promise<void>    // delete everything, at sign-out
 ```
 
 Writes update memory/query membership/persistence immediately and enqueue an
 ordered op. Persisted ops replay at boot and reconnect.
+
+`transaction(() => { ... })`: views hear its writes once, `push` gets them in one
+call, reads in it see the writes before. A throw writes nothing and reaches the caller.
+No await inside (type error). Nested = part of the parent. If an older write of one row
+is out, the whole transaction waits, and later writes too. The remote answers each op
+alone; a refused op does not undo the others. `Store.make` still sends one op at a time.
 
 `Store.make` sends one op at a time in outbox order:
 
@@ -117,6 +128,11 @@ ordered op. Persisted ops replay at boot and reconnect.
 - `{outcome:"rejected", message, kind?}` rejects only that op and continues;
   kind "refused" (default: rules say no) | "invalid" (client fault)
 - `"transient"` stops; current and later ops stay pending
+
+One write per row is out at a time. Later edits of that row wait as one op (the last
+state) until the answer, then go with the saved row as `base`. `retry` is an answer:
+only the last state goes, with the first `base`, at the next tick or write. Every op
+must get an answer, or its row sends nothing more until a restart.
 
 `merge(change, remote)` mutates the local object in place and returns boolean.
 Default: `Store.byMember({})`, a three-way merge of top-level members. Unedited
@@ -139,6 +155,46 @@ clears it. `retry`/`discard` act only on the exact current record. Retry
 reapplies a copy through the normal optimistic path against current truth.
 Retry on an "invalid" rejection is a no-op that keeps it; only discard settles it.
 
+## Kept scopes
+
+A scope is a part of the data that the app names, such as a deck. A kept scope has
+every row, so any query in it answers `local` offline, also one never asked before.
+
+```ts
+scopes: {
+  scope: (query) => query.deck,        // undefined: asks across scopes
+  follow(deck, stamp, channel) {},     // stamp undefined: send `whole`
+}
+// channel: whole(rows, stamp) | changes(rows, removedIds, stamp) | live()
+//        | fail(message) | end() | lost() | finally(teardown)
+store.scopes?: { kept, keep(scope), release(scope), drop(scope) }
+```
+
+- Only in a page whose store runs in a worker (PWA). Elsewhere `scopes` is absent:
+  check it, and show no switch.
+- `kept[scope]`: `partial` downloading | `local` complete | `fresh` followed |
+  undefined not kept. Read `scopes.kept` in an observer each time.
+- Every row that matches a query must be in the scope it names. If not, the answer
+  says `local` and the row is missing.
+- Give all follows one ordered connection. A row that moves between two scopes can
+  stay old over separate ones.
+- `whole`: a row not listed left the scope. `changes` also has what this device
+  wrote. `live()`: all changes are there, each new one will follow; alone, nothing
+  changed since the stamp. First call with no stamp is `whole`.
+- `end()` when the connection is lost; the next tick online follows again. `lost()`
+  when the device may not read the scope; the store drops it. An expired session is
+  `end()`.
+- `release`: stop, rows stay until the next purge. `drop`: stop and delete now.
+- Decide what to keep from the app's own list of rights, never from what is missing
+  in `kept`.
+- One store for all rows of the app: no transaction covers two stores.
+
+`clear()` deletes rows, records, kept scopes, rejections and waiting writes. Warn
+on `status.pending` first. Sign-out order: forget the session on the device, also
+in the worker; `await store.clear()`; leave the page; tell the server later. It
+rejects when storage can still hold something: call it again, then ask the person
+to delete the data of the site. With the store in the page, each tab clears its own.
+
 ## Persistence
 
 `Kv` is one string keyspace:
@@ -147,12 +203,17 @@ Retry on an "invalid" rejection is a no-op that keeps it; only discard settles i
 get(tag, keys | undefined, set)
 keys(tag, set)
 set(tag, key, value | undefined)
+own?(lost)   // optional, for a worker: take the storage; then write only while it is ours
 ```
 
+All `set` made in one run of code, with no `get` and no `keys` between them, are
+kept whole or not at all. A read answers what was written before it. Tags are not a
+fixed list: each kept scope has its own.
+
 The shipped store keeps rows (`Store.rowTag === "row"`), query records,
-outbox entries, and rejections under tags in that keyspace. Query records
-contain key, query, ids, and lastSeen. Pending ops, rejections, and surviving
-records root rows during mark-and-sweep purge. Purge first runs on the first tick, then at most every
+outbox entries, rejections, kept scopes and an era under tags in that keyspace. Query records
+contain key, query, ids, and lastSeen. Pending ops, rejections, kept scopes, and
+surviving records root rows during mark-and-sweep purge. Purge first runs on the first tick, then at most every
 `local / 8`.
 
 `@tilia/query/indexeddb` exports only `make({name, store?, version?,
@@ -185,11 +246,12 @@ addEventListener("tilia-query:replaced", askToReload); // a new version took ove
 Without Vite, `@tilia/query/worker`: `serve(setup, name)` in a `SharedWorker`
 returns its heartbeat (`setInterval(serve(setup, "cards"), 15_000)`);
 `shared(start, replaced?)` in the page is a `StoreFactory`. Page and worker both
-need their own tick. Guide: `docs/pwa.md`.
+need their own tick. The URL of the worker must change when its code changes.
+Guide: `docs/pwa.md`.
 
 ## Advanced custom channels
 
-Use `Store.custom({remote, persist?, lookup?, merge?, expiry?})` for a
+Use `Store.custom({remote, persist?, lookup?, merge?, expiry?, scopes?})` for a
 channel-backed remote, especially live/server-push sources.
 
 Remote read channel:
@@ -200,7 +262,10 @@ Remote read channel:
 - `end()`: close and return live query to periodic refresh
 - `finally(fn)`: one teardown slot, run once on close
 
-Remote write channel:
+Remote write channel. `push(ops, channel)` gets `{op:"upsert", value, base?}` and
+`{op:"remove", id, base?}`. `base` (a copy) is the row the write started from, or a
+newer one the remote said since: read the revision the person edited, and find the
+changed and cleared members. Absent on a create. A row edited in place is its own base.
 
 - `set(value)`, `removed(id)`: confirm one op
 - `conflict(value)`: answer one op; an accepted merge keeps it pending,
@@ -215,13 +280,16 @@ does not end a live find. `receive.changed/removed` are inbound facts and do
 not affect query freshness.
 
 `lookup(query,{partial,local})` may claim local only if its own index proves a
-complete answer.
+complete answer. For a query by id, read `persist.get(Store.rowTag, [id], set)`:
+the row found is the whole answer.
+
+A store of your own gets `binding.clear()`, which forgets every query and row.
 
 ## Docs
 
 - `README.md`: default-first usage and IndexedDB
 - `TECHNICAL.md`: engine/store seam, claims, channels, outbox, rejections,
-  registry, and purge
+  registry, kept scopes, clear, purge, and known limits
 - `docs/pwa.md`: make a PWA
 - `docs/vision.md`: intent
 - `../tilia/llms.txt`: Tilia reactive core

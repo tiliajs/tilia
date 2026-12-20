@@ -13,7 +13,8 @@ signature.ts: |-
     persist?: Kv,
     lookup?: (query: Q, channel: LocalChannel<T>) => void,
     merge?: (change: Change<T>, remote: T) => boolean,
-    expiry?: StoreExpiry
+    expiry?: StoreExpiry,
+    scopes?: ScopeConfig<T, Q>
   }
 signature.res: |-
   type Store.channels<'query, 'a> = {
@@ -22,6 +23,7 @@ signature.res: |-
     lookup?: ('query, Channel.local<'a>) => unit,
     merge?: (~change: change<'a>, ~remote: 'a) => bool,
     expiry?: Store.expiry,
+    scopes?: Store.scopeConfig<'query, 'a>,
   }
 label: StoreChannels
 ---
@@ -33,6 +35,7 @@ label: StoreChannels
 - `lookup` may answer an unregistered query from a custom index as `partial` or certified `local`.
 - `merge` reconciles remote values with local state in place and returns whether it succeeded. It defaults to [Store.byMember](api.html#store-by-member).
 - `expiry` controls how long unheld query records remain in local retention.
+- `scopes` says what a person can keep whole on a device. See [ScopeConfig](api.html#scope-config-type).
 
 ```typescript
 // `Store.custom` with everything the shipped store offers around a remote:

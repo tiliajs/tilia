@@ -29,8 +29,8 @@ type kind = TiliaQuerySchema.kind =
 
 @tag("op")
 type op<'a> = TiliaQueryStore.op<'a> =
-  | @as("upsert") Upsert({value: 'a})
-  | @as("remove") Remove({id: string})
+  | @as("upsert") Upsert({value: 'a, base?: 'a})
+  | @as("remove") Remove({id: string, base?: 'a})
 
 @tag("rejection")
 type rejection<'a> = TiliaQueryStore.rejection<'a> =
@@ -67,6 +67,9 @@ type binding<'a> = TiliaQueryEngine.binding<'a> = {
   changed: array<'a> => unit,
   removed: array<string> => unit,
   place: 'a => unit,
+  clear: unit => unit,
+  remember: unit => Map.t<string, option<'a>> => unit,
+  alone?: bool,
 }
 
 type source<'query, 'a> = TiliaQueryEngine.source<'query, 'a> = {
@@ -112,6 +115,13 @@ type receive<'a> = TiliaQueryStore.receive<'a> = {
   removed: array<string> => unit,
 }
 
+type scopes = TiliaQueryStore.scopes = {
+  kept: dict<claim>,
+  keep: string => unit,
+  release: string => unit,
+  drop: string => unit,
+}
+
 type canopy = TiliaQueryEngine.canopy = {
   live: array<string>,
   idle: array<string>,
@@ -135,10 +145,14 @@ module Store = {
   type t<'a> = TiliaQueryStore.t<'a> = {
     upsert: 'a => unit,
     remove: string => unit,
+    transaction: (unit => unit) => unit,
     receive: receive<'a>,
     status: status<'a>,
     retry: rejection<'a> => unit,
     discard: rejection<'a> => unit,
+    scopes?: scopes,
+    clear: unit => promise<unit>,
+    _alone: (string => unit, ~lost: unit => unit=?) => option<TiliaQueryStore.alone<'a>>,
   }
 
   module Kv = TiliaQueryStore.Kv
@@ -147,12 +161,18 @@ module Store = {
 
   let rowTag = TiliaQueryStore.rowTag
 
+  type scopeConfig<'query, 'a> = TiliaQueryStore.scopeConfig<'query, 'a> = {
+    scope: 'query => option<string>,
+    follow: (string, ~stamp: option<string>, Channel.follow<'a>) => unit,
+  }
+
   type channels<'query, 'a> = {
     remote: remote<'query, 'a>,
     persist?: Kv.t,
     lookup?: ('query, Channel.local<'a>) => unit,
     merge?: (~change: change<'a>, ~remote: 'a) => bool,
     expiry?: expiry,
+    scopes?: scopeConfig<'query, 'a>,
   }
 
   let _expiry: expiry = {
@@ -181,6 +201,7 @@ module Store = {
     lookup?: ('query, Channel.local<'a>) => unit,
     merge?: (~change: change<'a>, ~remote: 'a) => bool,
     expiry?: expiry,
+    scopes?: scopeConfig<'query, 'a>,
   }
 
   let online = TiliaQueryStore.online
@@ -189,7 +210,7 @@ module Store = {
 
   let byMember = TiliaQueryStore.byMember
 
-  let custom = ({remote, ?persist, ?lookup, ?merge, ?expiry}: channels<'query, 'a>) =>
+  let custom = ({remote, ?persist, ?lookup, ?merge, ?expiry, ?scopes}: channels<'query, 'a>) =>
     (schema, binding) =>
       TiliaQueryStore.connect(
         {
@@ -205,6 +226,7 @@ module Store = {
           },
           ?lookup,
           ?merge,
+          ?scopes,
         },
         binding,
       )
@@ -215,7 +237,10 @@ module Store = {
    * protocol are ours; what is left is a translation table.
    */
   let make = (
-    {find, upsert, remove, ?online, ?persist, ?lookup, ?merge, ?expiry}: config<'query, 'a>,
+    {find, upsert, remove, ?online, ?persist, ?lookup, ?merge, ?expiry, ?scopes}: config<
+      'query,
+      'a,
+    >,
   ) => {
     let signal = switch online {
     | Some(online) => online
@@ -228,6 +253,7 @@ module Store = {
         ?lookup,
         ?merge,
         ?expiry,
+        ?scopes,
       })(schema, binding)
   }
 }

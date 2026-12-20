@@ -2,13 +2,17 @@
 
 import * as Tilia from "tilia/src/Tilia.mjs";
 import * as TiliaQuery from "./TiliaQuery.mjs";
+import * as Stdlib_Array from "@rescript/runtime/lib/es6/Stdlib_Array.js";
+import * as Stdlib_Float from "@rescript/runtime/lib/es6/Stdlib_Float.js";
 import * as Stdlib_Option from "@rescript/runtime/lib/es6/Stdlib_Option.js";
+import * as Stdlib_JsError from "@rescript/runtime/lib/es6/Stdlib_JsError.js";
+import * as Stdlib_Promise from "@rescript/runtime/lib/es6/Stdlib_Promise.js";
 import * as TiliaQueryStore from "./TiliaQueryStore.mjs";
 import * as Primitive_option from "@rescript/runtime/lib/es6/Primitive_option.js";
 import * as TiliaQueryEngine from "./TiliaQueryEngine.mjs";
 import * as TiliaQuerySchema from "./TiliaQuerySchema.mjs";
 
-function host(config) {
+function host(config, announce, lost) {
   let now = config.now;
   let now$1 = now !== undefined ? now : () => Date.now();
   let key = config.key;
@@ -58,7 +62,28 @@ function host(config) {
           TAG: "Changed",
           values: [value]
         });
-      }
+      },
+      clear: binding.clear,
+      remember: () => {
+        let putBack = binding.remember();
+        return rows => {
+          putBack(rows);
+          rows.forEach((row, rid) => {
+            if (row !== undefined) {
+              return broadcast({
+                TAG: "Changed",
+                values: [Primitive_option.valFromOption(row)]
+              });
+            } else {
+              return broadcast({
+                TAG: "Removed",
+                ids: [rid]
+              });
+            }
+          });
+        };
+      },
+      alone: true
     });
     let source = match[0];
     return [
@@ -155,14 +180,142 @@ function host(config) {
       });
     }
   };
+  let letGo = page => TiliaQuerySchema.Dict.forEachWithKey(page.finds, (param, fid) => {
+    param[1]();
+    TiliaQuerySchema.Dict.$$delete(page.finds, fid);
+  });
   let forget = page => {
     page.known = false;
-    TiliaQuerySchema.Dict.forEach(page.finds, param => param[1]());
+    letGo(page);
     let i = pages.indexOf(page);
     if (i !== -1) {
       pages.splice(i, 1);
       return;
     }
+  };
+  let replacement = {
+    contents: undefined
+  };
+  let era = {
+    contents: undefined
+  };
+  let past = asked => Stdlib_Option.mapOr(era.contents, true, now => Stdlib_Option.getOr(Stdlib_Float.fromString(asked), 0.0) < Stdlib_Option.getOr(Stdlib_Float.fromString(now), 0.0));
+  let reading = {
+    contents: false
+  };
+  let waiting = [];
+  let resume = () => {
+    while (true) {
+      if (era.contents === undefined || reading.contents) {
+        return;
+      }
+      let job = waiting.shift();
+      if (job === undefined) {
+        return;
+      }
+      job();
+      continue;
+    };
+  };
+  let inTurn = job => {
+    waiting.push(job);
+    resume();
+  };
+  let learn = now => {
+    era.contents = now;
+    reading.contents = false;
+    broadcast({
+      TAG: "Era",
+      wire: 1,
+      era: now
+    });
+    resume();
+  };
+  let alone = store._alone(now => {
+    if (replacement.contents === undefined) {
+      learn(now);
+      return announce(now);
+    } else if (era.contents === undefined) {
+      return learn(now);
+    } else {
+      return;
+    }
+  }, lost);
+  let safe = () => Stdlib_Option.mapOr(alone, Promise.resolve(true), param => param.safe());
+  let grouped = {
+    contents: false
+  };
+  let clearScopes = {
+    contents: () => {}
+  };
+  let watchScopes = scopes => {
+    clearScopes.contents = Tilia.watch(() => {
+      if (grouped.contents) {
+        return [];
+      } else {
+        return Object.entries(scopes.kept);
+      }
+    }, param => {
+      if (!grouped.contents) {
+        grouped.contents = true;
+        setTimeout(() => {
+          grouped.contents = false;
+          clearScopes.contents();
+          if (replacement.contents === undefined) {
+            broadcast({
+              TAG: "Scopes",
+              kept: scopes.kept
+            });
+            return watchScopes(scopes);
+          }
+        }, 50);
+        return;
+      }
+    });
+  };
+  let scopes = Stdlib_Option.flatMap(alone, param => param.scopes);
+  Stdlib_Option.forEach(scopes, watchScopes);
+  let cleared = {
+    contents: Promise.resolve(true)
+  };
+  let clear = () => {
+    era.contents = undefined;
+    pages.forEach(letGo);
+    cleared.contents = Stdlib_Promise.$$catch(store.clear().then(async () => true), async param => false);
+  };
+  let started = made => {
+    let base = made.base;
+    let shown = edited => TiliaQuerySchema.sortedStringify(Primitive_option.some(edited)) === TiliaQuerySchema.sortedStringify(base);
+    return Stdlib_Option.getOr(Stdlib_Array.findMap(store.status.rejected, rejection => {
+      let exit = 0;
+      switch (rejection.rejection) {
+        case "createConflict" :
+        case "createFailed" :
+          exit = 1;
+          break;
+        case "updateConflict" :
+        case "updateFailed" :
+          exit = 2;
+          break;
+        case "removeConflict" :
+        case "removeFailed" :
+          return;
+      }
+      switch (exit) {
+        case 1 :
+          if (!shown(rejection.edited)) {
+            return;
+          }
+          let newrecord = {...made};
+          return newrecord.base = undefined, newrecord;
+        case 2 :
+          if (!shown(rejection.edited)) {
+            return;
+          }
+          let newrecord$1 = {...made};
+          return newrecord$1.base = Primitive_option.some(rejection.base), newrecord$1;
+      }
+    }), made);
   };
   let write = param => {
     let value = param.value;
@@ -187,11 +340,151 @@ function host(config) {
     }
     store.upsert(value$1);
   };
-  let replacement = {
-    contents: undefined
+  let order = {
+    contents: Promise.resolve()
+  };
+  let inOrder = job => {
+    order.contents = order.contents.then(job);
+  };
+  let take = (request, answer) => {
+    let match = replacement.contents;
+    if (match !== undefined) {
+      return inOrder(async () => match(request));
+    }
+    if (typeof request !== "object") {
+      return;
+    }
+    switch (request.TAG) {
+      case "Write" :
+        let match$1 = request.made;
+        let wid = match$1.wid;
+        if (past(request.era)) {
+          return answer({
+            TAG: "Stored",
+            wid: wid
+          });
+        }
+        let first = new Set();
+        let missing = [];
+        let writes = match$1.writes.map(made => {
+          if (first.has(made.id)) {
+            return made;
+          }
+          first.add(made.id);
+          let made$1 = started(made);
+          if (made$1.base !== undefined && rows.item(made$1.id) === undefined) {
+            missing.push(made$1.id);
+          }
+          return made$1;
+        });
+        let run = () => {
+          if (writes.length !== 1) {
+            store.transaction(() => {
+              writes.forEach(write);
+            });
+          } else {
+            write(writes[0]);
+          }
+          let safe$1 = safe();
+          inOrder(async () => {
+            if (await safe$1) {
+              return answer({
+                TAG: "Stored",
+                wid: wid
+              });
+            } else {
+              return Stdlib_Option.forEach(replacement.contents, forward => forward(request));
+            }
+          });
+        };
+        if (alone !== undefined && missing.length !== 0) {
+          reading.contents = true;
+          alone.late(missing, found => {
+            if (replacement.contents === undefined) {
+              found.forEach(row => Stdlib_Option.forEach(row, rows.place));
+              return run();
+            } else {
+              return take(request, answer);
+            }
+          }).finally(() => {
+            reading.contents = false;
+            resume();
+          });
+          return;
+        } else {
+          return run();
+        }
+      case "Act" :
+        let act = request.act;
+        let wid$1 = request.wid;
+        let asked = request.era;
+        if (typeof act !== "object") {
+          if (!past(asked)) {
+            clear();
+          }
+          cleared.contents.then(async empty => {
+            if (await safe()) {
+              if (replacement.contents === undefined) {
+                return answer({
+                  TAG: "Cleared",
+                  wid: wid$1,
+                  empty: empty
+                });
+              } else {
+                return;
+              }
+            } else {
+              return take(request, answer);
+            }
+          });
+          return;
+        }
+        if (alone !== undefined) {
+          let scopes$1 = alone.scopes;
+          if (scopes$1 !== undefined && !past(asked)) {
+            if (typeof act === "object") {
+              switch (act.TAG) {
+                case "Keep" :
+                  scopes$1.keep(act.scope);
+                  break;
+                case "Release" :
+                  scopes$1.release(act.scope);
+                  break;
+                case "Drop" :
+                  scopes$1.drop(act.scope);
+                  break;
+              }
+            }
+            alone.settled().then(safe).then(param => {
+              if (replacement.contents === undefined) {
+                return answer({
+                  TAG: "Stored",
+                  wid: wid$1
+                });
+              } else {
+                return take(request, answer);
+              }
+            });
+            return;
+          }
+        }
+        answer({
+          TAG: "Stored",
+          wid: wid$1
+        });
+        if (scopes === undefined) {
+          console.error("`keep`, `release` and `drop` need `scopes` in the configuration of the store");
+          return;
+        } else {
+          return;
+        }
+        break;
+      default:
+        return;
+    }
   };
   return {
-    connect: port => {
+    connect: port => inTurn(() => {
       let page = {
         port: port,
         finds: TiliaQuerySchema.Dict.make(),
@@ -199,80 +492,108 @@ function host(config) {
         known: true
       };
       pages.push(page);
+      Stdlib_Option.forEach(era.contents, era => post(page, {
+        TAG: "Era",
+        wire: 1,
+        era: era
+      }));
       if (replacement.contents === undefined) {
         post(page, {
           TAG: "Online",
           online: online.value
         });
         post(page, status());
+        Stdlib_Option.forEach(scopes, param => post(page, {
+          TAG: "Scopes",
+          kept: param.kept
+        }));
       } else {
         post(page, "Replaced");
       }
       port.onmessage = message => {
         JSON.parse(message.data).forEach(request => {
           page.heardAt = now$1();
-          let forward = replacement.contents;
-          if (forward !== undefined) {
-            if (typeof request !== "object") {
-              if (request === "Tick") {
-                return post(page, "Alive");
-              } else {
-                return;
-              }
-            } else if (request.TAG === "Write") {
-              return forward(request.write);
-            } else {
-              return;
-            }
-          } else if (page.known) {
-            if (typeof request !== "object") {
-              if (request === "Tick") {
-                return post(page, "Alive");
-              } else {
-                return forget(page);
-              }
-            }
-            switch (request.TAG) {
-              case "Find" :
-                let asked = request.query;
-                let fid = request.fid;
-                let read = () => query.array(asked);
-                let close = Tilia.watch(read, result => answer(page, fid, result));
-                page.finds[fid] = [
-                  key$1(asked),
-                  close
-                ];
-                return answer(page, fid, query.array(asked));
-              case "Close" :
-                let fid$1 = request.fid;
-                let match = page.finds[fid$1];
-                if (match == null) {
-                  return;
-                }
-                match[1]();
-                return TiliaQuerySchema.Dict.$$delete(page.finds, fid$1);
-              case "Write" :
-                let made = request.write;
-                write(made);
-                return post(page, {
-                  TAG: "Stored",
-                  wid: made.wid
-                });
-              case "Change" :
-                return store.receive.changed(request.values);
-              case "Remove" :
-                return store.receive.removed(request.ids);
-              case "Retry" :
-                return Stdlib_Option.forEach(rejectionOf(request.n), store.retry);
-              case "Discard" :
-                return Stdlib_Option.forEach(rejectionOf(request.n), store.discard);
-            }
-          } else {
+          if (!page.known) {
             return post(page, "Lost");
           }
+          if (typeof request !== "object" && request === "Tick") {
+            return post(page, "Alive");
+          }
+          inTurn(() => {
+            let exit = 0;
+            if (typeof request !== "object") {
+              exit = 1;
+            } else {
+              switch (request.TAG) {
+                case "Write" :
+                case "Act" :
+                  exit = 2;
+                  break;
+                default:
+                  exit = 1;
+              }
+            }
+            switch (exit) {
+              case 1 :
+                if (replacement.contents !== undefined) {
+                  return;
+                }
+                let exit$1 = 0;
+                if (typeof request !== "object") {
+                  if (request === "Tick") {
+                    return;
+                  } else {
+                    return forget(page);
+                  }
+                }
+                switch (request.TAG) {
+                  case "Find" :
+                    let asked = request.query;
+                    let fid = request.fid;
+                    let read = () => query.array(asked);
+                    let close = Tilia.watch(read, result => answer(page, fid, result));
+                    page.finds[fid] = [
+                      key$1(asked),
+                      close
+                    ];
+                    return answer(page, fid, query.array(asked));
+                  case "Close" :
+                    let fid$1 = request.fid;
+                    let match = page.finds[fid$1];
+                    if (match == null) {
+                      return;
+                    }
+                    match[1]();
+                    return TiliaQuerySchema.Dict.$$delete(page.finds, fid$1);
+                  case "Change" :
+                  case "Remove" :
+                    exit$1 = 3;
+                    break;
+                  case "Retry" :
+                    return Stdlib_Option.forEach(rejectionOf(request.n), store.retry);
+                  case "Discard" :
+                    return Stdlib_Option.forEach(rejectionOf(request.n), store.discard);
+                }
+                if (exit$1 === 3) {
+                  if (past(request.era)) {
+                    return;
+                  }
+                  if (typeof request === "object") {
+                    if (request.TAG === "Change") {
+                      return store.receive.changed(request.values);
+                    } else {
+                      return store.receive.removed(request.ids);
+                    }
+                  }
+                }
+                break;
+              case 2 :
+                return take(request, reply => post(page, reply));
+            }
+          });
         });
       };
-    },
+    }),
     tick: () => {
       if (replacement.contents !== undefined) {
         return;
@@ -281,18 +602,26 @@ function host(config) {
       let limit = now$1() - memory;
       pages.filter(page => page.heardAt < limit).forEach(forget);
     },
-    write: write,
-    stored: wid => broadcast({
-      TAG: "Stored",
-      wid: wid
-    }),
-    replace: forward => {
+    take: (request, answer) => inTurn(() => take(request, answer)),
+    tell: reply => {
+      if (typeof reply !== "object" || reply.TAG !== "Era") {
+        return broadcast(reply);
+      } else {
+        return learn(reply.era);
+      }
+    },
+    replace: async forward => {
       replacement.contents = forward;
       clearStatus();
       clearOnline();
-      pages.forEach(page => TiliaQuerySchema.Dict.forEach(page.finds, param => param[1]()));
+      clearScopes.contents();
+      pages.forEach(letGo);
       query.dispose();
       broadcast("Replaced");
+      await cleared.contents;
+      if (alone !== undefined) {
+        return await alone.stop();
+      }
     }
   };
 }
@@ -302,17 +631,28 @@ let onConnect = (function onConnect(connect) {
 });
 
 let own = (function own(name, taken, lost) {
-  navigator.locks
-    .request(name, {steal: true}, () => {
+  let held = false, free;
+  const limit = new AbortController();
+  const ask = (options) =>
+    navigator.locks.request(name, options, () => {
+      held = true;
+      clearTimeout(timer);
       taken();
-      return new Promise(() => {});
-    })
+      return new Promise((resolve) => (free = resolve));
+    });
+  const timer = setTimeout(() => limit.abort(), 5000);
+  ask({signal: limit.signal})
+    .catch((error) => held ? Promise.reject(error) : ask({steal: true}))
     .catch(lost);
+  return () => free();
 });
 
 function serve(config, name) {
   let hosted = {
     contents: undefined
+  };
+  let gone = {
+    contents: false
   };
   let early = [];
   onConnect(port => {
@@ -325,41 +665,154 @@ function serve(config, name) {
     }
   });
   let name$1 = `@tilia/query ` + name;
-  let relay = new BroadcastChannel(name$1);
-  let taken = () => {
-    let host$1 = host(config);
+  let leave = new BroadcastChannel(name$1);
+  let relay = new BroadcastChannel(name$1 + ` ` + (1).toString());
+  let say = said => relay.postMessage(JSON.stringify([said]));
+  let listen = hear => {
     relay.onmessage = message => {
-      JSON.parse(message.data).forEach(said => {
-        if (said.TAG !== "Forward") {
-          return;
-        }
-        let write = said.write;
-        host$1.write(write);
-        relay.postMessage(JSON.stringify([{
-            TAG: "Kept",
-            wid: write.wid
-          }]));
-      });
+      JSON.parse(message.data).forEach(hear);
     };
+  };
+  let lost = {
+    contents: () => {}
+  };
+  let taken = () => {
+    let announced = {
+      contents: false
+    };
+    let host$1 = host(config, era => {
+      announced.contents = true;
+      say({
+        TAG: "Now",
+        era: era
+      });
+    }, () => lost.contents());
+    let answer = reply => {
+      if (typeof reply !== "object") {
+        return;
+      }
+      switch (reply.TAG) {
+        case "Stored" :
+          return say({
+            TAG: "Kept",
+            wid: reply.wid
+          });
+        case "Cleared" :
+          return say({
+            TAG: "Ended",
+            wid: reply.wid,
+            empty: reply.empty
+          });
+        default:
+          return;
+      }
+    };
+    listen(said => {
+      switch (said.TAG) {
+        case "Forward" :
+        case "Ask" :
+          break;
+        default:
+          return;
+      }
+      if (announced.contents) {
+        if (said.TAG === "Forward") {
+          return host$1.take({
+            TAG: "Write",
+            era: said.era,
+            made: said.made
+          }, answer);
+        } else {
+          return host$1.take({
+            TAG: "Act",
+            era: said.era,
+            wid: said.wid,
+            act: said.act
+          }, answer);
+        }
+      }
+    });
     hosted.contents = host$1;
     early.forEach(host$1.connect);
   };
-  let lost = () => Stdlib_Option.forEach(hosted.contents, host => {
-    relay.onmessage = message => {
-      JSON.parse(message.data).forEach(said => {
-        if (said.TAG === "Forward") {
-          return;
-        } else {
-          return host.stored(said.wid);
+  let leaveIt = async () => {
+    let host = hosted.contents;
+    if (host !== undefined && !gone.contents) {
+      gone.contents = true;
+      listen(said => {
+        switch (said.TAG) {
+          case "Forward" :
+          case "Ask" :
+            return;
+          case "Kept" :
+            return host.tell({
+              TAG: "Stored",
+              wid: said.wid
+            });
+          case "Ended" :
+            return host.tell({
+              TAG: "Cleared",
+              wid: said.wid,
+              empty: said.empty
+            });
+          case "Now" :
+            return host.tell({
+              TAG: "Era",
+              wire: 1,
+              era: said.era
+            });
         }
       });
-    };
-    host.replace(write => relay.postMessage(JSON.stringify([{
-        TAG: "Forward",
-        write: write
-      }])));
+      return await host.replace(request => {
+        if (typeof request !== "object") {
+          return;
+        }
+        switch (request.TAG) {
+          case "Write" :
+            return say({
+              TAG: "Forward",
+              era: request.era,
+              made: request.made
+            });
+          case "Act" :
+            return say({
+              TAG: "Ask",
+              era: request.era,
+              wid: request.wid,
+              act: request.act
+            });
+          default:
+            return;
+        }
+      });
+    }
+  };
+  lost.contents = () => {
+    leaveIt();
+  };
+  leave.postMessage("leave");
+  let asked = {
+    contents: false
+  };
+  let free = {
+    contents: () => {}
+  };
+  let go = () => {
+    if (asked.contents && hosted.contents !== undefined && !gone.contents) {
+      leaveIt().then(() => free.contents());
+      return;
+    }
+  };
+  leave.onmessage = param => {
+    asked.contents = true;
+    go();
+  };
+  free.contents = own(name$1, () => {
+    taken();
+    go();
+  }, () => {
+    leaveIt();
   });
-  own(name$1, taken, lost);
   return () => Stdlib_Option.forEach(hosted.contents, host => host.tick());
 }
 
@@ -379,14 +832,29 @@ function shared(start, $staropt$star) {
       return prefix + ` ` + last.contents.toString();
     };
     let finds = TiliaQuerySchema.Dict.make();
-    let writes = [];
-    let later = TiliaQuerySchema.Dict.make();
     let match$1 = Tilia.signal(0);
     let setHeld = match$1[1];
     let held = match$1[0];
-    let match$2 = Tilia.signal(0);
-    let setQueued = match$2[1];
-    let queued = match$2[0];
+    let sent = [];
+    let writes = () => sent.flatMap(param => param.writes);
+    let letGo = made => {
+      sent.splice(sent.indexOf(made), 1);
+      setHeld(writes().length);
+    };
+    let running = {
+      contents: undefined
+    };
+    let later = TiliaQuerySchema.Dict.make();
+    let acts = [];
+    let early = [];
+    let era = {
+      contents: undefined
+    };
+    let match$2 = Tilia.signal(TiliaQuerySchema.Dict.make());
+    let setKept = match$2[1];
+    let match$3 = Tilia.signal(0);
+    let setQueued = match$3[1];
+    let queued = match$3[0];
     let status = Tilia.tilia({
       pending: Tilia.computed(() => held.value + queued.value | 0),
       rejected: []
@@ -400,6 +868,9 @@ function shared(start, $staropt$star) {
     let silent = {
       contents: false
     };
+    let greeted = {
+      contents: false
+    };
     let old = {
       contents: false
     };
@@ -409,8 +880,40 @@ function shared(start, $staropt$star) {
         return port$1.postMessage(JSON.stringify([request]));
       }
     };
-    let writing = rid => writes.some(write => write.id === rid);
-    let overlay = (query, values) => writes.reduce((values, param) => {
+    let tell = request => {
+      if (greeted.contents) {
+        return Stdlib_Option.forEach(era.contents, era => send(request(era)));
+      }
+    };
+    let sendWrite = made => tell(era => ({
+      TAG: "Write",
+      era: era,
+      made: made
+    }));
+    let sendAct = asked => {
+      let wid = asked.wid;
+      let act = asked.act;
+      tell(now => {
+        let era = Stdlib_Option.getOr(asked.era, now);
+        asked.era = era;
+        return {
+          TAG: "Act",
+          era: era,
+          wid: wid,
+          act: act
+        };
+      });
+    };
+    let deliver = request => {
+      if (greeted.contents) {
+        return tell(request);
+      } else {
+        early.push(request);
+        return;
+      }
+    };
+    let writing = rid => writes().some(write => write.id === rid);
+    let overlay = (query, values) => writes().reduce((values, param) => {
       let wid = param.id;
       let others = values.filter(v => id(v) !== wid);
       let match = binding.item(wid);
@@ -437,6 +940,42 @@ function shared(start, $staropt$star) {
         return others;
       }
     }, values);
+    let settled = (wid, empty) => Stdlib_Option.forEach(acts.find(asked => asked.wid === wid), asked => {
+      acts.splice(acts.indexOf(asked), 1);
+      asked.settle(empty);
+    });
+    let rejected = list => {
+      let shown = status.rejected.slice();
+      let records = list.map(param => {
+        let n = param.n;
+        let record = shown.find(record => numbers.contents.get(record) === n);
+        if (record !== undefined) {
+          return record;
+        } else {
+          return param.rejection;
+        }
+      });
+      status.rejected.splice(0, status.rejected.length, ...records);
+      list.forEach((param, i) => {
+        let n = param.n;
+        Stdlib_Option.forEach(status.rejected[i], record => {
+          numbers.contents.set(record, n);
+        });
+      });
+    };
+    let dropWrites = () => {
+      sent.splice(0, sent.length);
+      TiliaQuerySchema.Dict.clear(later);
+      setHeld(0);
+    };
+    let forget = () => {
+      dropWrites();
+      early.splice(0, early.length);
+      setQueued(0);
+      rejected([]);
+      setKept(TiliaQuerySchema.Dict.make());
+      binding.clear();
+    };
     let open_ = () => {
       let port$1 = port.contents;
       if (port$1 !== undefined) {
@@ -444,145 +983,226 @@ function shared(start, $staropt$star) {
         port$1.postMessage(JSON.stringify(["Bye"]));
         port$1.close();
       }
+      greeted.contents = false;
+      silent.contents = false;
       numbers.contents = new WeakMap();
       let opened = start().port;
       port.contents = opened;
       opened.onmessage = message => Tilia.batch(() => {
-        JSON.parse(message.data).forEach(receive);
-      });
-      writes.forEach(write => send({
-        TAG: "Write",
-        write: write
-      }));
-      TiliaQuerySchema.Dict.forEachWithKey(finds, (param, fid) => send({
-        TAG: "Find",
-        fid: fid,
-        query: param.query
-      }));
-    };
-    let receive = reply => {
-      if (typeof reply !== "object") {
-        switch (reply) {
-          case "Alive" :
-            silent.contents = false;
-            return;
-          case "Lost" :
-            return open_();
-          case "Replaced" :
-            old.contents = true;
-            return replaced();
-        }
-      } else {
-        switch (reply.TAG) {
-          case "Online" :
-            return setOnline(reply.online);
-          case "Answer" :
-            let find = finds[reply.fid];
-            if (find == null) {
-              return;
-            }
-            let values = overlay(find.query, reply.values);
-            switch (reply.claim) {
-              case "partial" :
-                return find.channel.partial(values);
-              case "local" :
-                if (find.live) {
-                  return find.channel.end();
-                } else {
-                  return find.channel.local(values);
+        JSON.parse(message.data).forEach(reply => {
+          if (port.contents === opened) {
+            let _reply = reply;
+            while (true) {
+              let reply$1 = _reply;
+              if (typeof reply$1 !== "object") {
+                switch (reply$1) {
+                  case "Alive" :
+                    silent.contents = false;
+                    return;
+                  case "Lost" :
+                    return open_();
+                  case "Replaced" :
+                    old.contents = true;
+                    return replaced();
                 }
-              case "fresh" :
-                find.live = true;
-                return find.channel.live(values);
-            }
-          case "Fail" :
-            let match = finds[reply.fid];
-            if (match == null) {
-              return;
-            } else {
-              return match.channel.fail(reply.message);
-            }
-          case "Changed" :
-            reply.values.forEach(value => {
-              if (writing(id(value))) {
-                later[id(value)] = [value];
-                return;
               } else {
-                return binding.changed([value]);
+                switch (reply$1.TAG) {
+                  case "Era" :
+                    if (reply$1.wire === 1) {
+                      let now = reply$1.era;
+                      let before = era.contents;
+                      let first = !greeted.contents;
+                      era.contents = now;
+                      greeted.contents = true;
+                      if (Stdlib_Option.mapOr(before, false, before => Stdlib_Option.getOr(Stdlib_Float.fromString(now), 0.0) > Stdlib_Option.getOr(Stdlib_Float.fromString(before), 0.0))) {
+                        forget();
+                      }
+                      if (first) {
+                        TiliaQuerySchema.Dict.forEachWithKey(finds, (param, fid) => send({
+                          TAG: "Find",
+                          fid: fid,
+                          query: param.query
+                        }));
+                      }
+                      sent.forEach(sendWrite);
+                      acts.forEach(sendAct);
+                      early.forEach(tell);
+                      early.splice(0, early.length);
+                      return;
+                    }
+                    Stdlib_Option.forEach(port.contents, port => port.close());
+                    port.contents = undefined;
+                    greeted.contents = false;
+                    _reply = "Replaced";
+                    continue;
+                  case "Online" :
+                    return setOnline(reply$1.online);
+                  case "Answer" :
+                    let find = finds[reply$1.fid];
+                    if (find == null) {
+                      return;
+                    }
+                    let values = overlay(find.query, reply$1.values);
+                    switch (reply$1.claim) {
+                      case "partial" :
+                        return find.channel.partial(values);
+                      case "local" :
+                        if (find.live) {
+                          return find.channel.end();
+                        } else {
+                          return find.channel.local(values);
+                        }
+                      case "fresh" :
+                        find.live = true;
+                        return find.channel.live(values);
+                    }
+                  case "Fail" :
+                    let match = finds[reply$1.fid];
+                    if (match == null) {
+                      return;
+                    } else {
+                      return match.channel.fail(reply$1.message);
+                    }
+                  case "Changed" :
+                    reply$1.values.forEach(value => {
+                      if (writing(id(value))) {
+                        later[id(value)] = [value];
+                        return;
+                      } else {
+                        return binding.changed([value]);
+                      }
+                    });
+                    return;
+                  case "Removed" :
+                    reply$1.ids.forEach(rid => {
+                      if (writing(rid)) {
+                        later[rid] = [];
+                        return;
+                      } else {
+                        return binding.removed([rid]);
+                      }
+                    });
+                    return;
+                  case "Status" :
+                    setQueued(reply$1.pending);
+                    return rejected(reply$1.rejected);
+                  case "Scopes" :
+                    return setKept(reply$1.kept);
+                  case "Stored" :
+                    let wid = reply$1.wid;
+                    settled(wid, true);
+                    return Stdlib_Option.forEach(sent.find(made => made.wid === wid), made => {
+                      letGo(made);
+                      made.writes.forEach(param => {
+                        let id = param.id;
+                        if (writing(id)) {
+                          return;
+                        }
+                        let rows = later[id];
+                        if (rows == null) {
+                          return;
+                        }
+                        TiliaQuerySchema.Dict.$$delete(later, id);
+                        if (rows.length !== 0) {
+                          return binding.changed(rows);
+                        } else {
+                          return binding.removed([id]);
+                        }
+                      });
+                    });
+                  case "Cleared" :
+                    return settled(reply$1.wid, reply$1.empty);
+                }
               }
-            });
-            return;
-          case "Removed" :
-            reply.ids.forEach(rid => {
-              if (writing(rid)) {
-                later[rid] = [];
-                return;
-              } else {
-                return binding.removed([rid]);
-              }
-            });
-            return;
-          case "Status" :
-            setQueued(reply.pending);
-            let list = reply.rejected;
-            let shown = status.rejected.slice();
-            let records = list.map(param => {
-              let n = param.n;
-              let record = shown.find(record => numbers.contents.get(record) === n);
-              if (record !== undefined) {
-                return record;
-              } else {
-                return param.rejection;
-              }
-            });
-            status.rejected.splice(0, status.rejected.length, ...records);
-            list.forEach((param, i) => {
-              let n = param.n;
-              Stdlib_Option.forEach(status.rejected[i], record => {
-                numbers.contents.set(record, n);
-              });
-            });
-            return;
-          case "Stored" :
-            let wid = reply.wid;
-            let write = writes.find(write => write.wid === wid);
-            if (write === undefined) {
-              return;
-            }
-            writes.splice(writes.indexOf(write), 1);
-            setHeld(writes.length);
-            if (writing(write.id)) {
-              return;
-            }
-            let rows = later[write.id];
-            if (rows == null) {
-              return;
-            }
-            TiliaQuerySchema.Dict.$$delete(later, write.id);
-            let rid = write.id;
-            if (rows.length !== 0) {
-              return binding.changed(rows);
-            } else {
-              return binding.removed([rid]);
-            }
-        }
-      }
+            };
+          }
+        });
+      });
     };
     open_();
-    let write = (rid, base, value) => {
-      let write_wid = next();
-      let write$1 = {
-        wid: write_wid,
+    let add = (made, write) => {
+      made.writes.push(write);
+      setHeld(writes().length);
+    };
+    let write = (rid, base, value, show) => Tilia.batch(() => {
+      let write = {
         id: rid,
         base: base,
         value: value
       };
-      writes.push(write$1);
-      setHeld(writes.length);
-      send({
+      let match = running.contents;
+      if (match !== undefined) {
+        let rows = match[1];
+        if (!rows.has(rid)) {
+          rows.set(rid, binding.item(rid));
+        }
+        show();
+        return add(match[0], write);
+      }
+      show();
+      let made_wid = next();
+      let made_writes = [];
+      let made = {
+        wid: made_wid,
+        writes: made_writes
+      };
+      sent.push(made);
+      add(made, write);
+      tell(era => ({
         TAG: "Write",
-        write: write$1
+        era: era,
+        made: made
+      }));
+    });
+    let transaction = job => {
+      if (running.contents !== undefined) {
+        return job();
+      }
+      let thrown = {
+        contents: undefined
+      };
+      Tilia.batch(() => {
+        let made_wid = next();
+        let made_writes = [];
+        let made = {
+          wid: made_wid,
+          writes: made_writes
+        };
+        let rows = new Map();
+        let putBack = binding.remember();
+        sent.push(made);
+        running.contents = [
+          made,
+          rows
+        ];
+        thrown.contents = TiliaQueryStore.attempt(job);
+        running.contents = undefined;
+        if (sent.includes(made)) {
+          if (thrown.contents !== undefined) {
+            letGo(made);
+            return putBack(rows);
+          } else if (made_writes.length !== 0) {
+            return tell(era => ({
+              TAG: "Write",
+              era: era,
+              made: made
+            }));
+          } else {
+            return letGo(made);
+          }
+        }
       });
+      TiliaQueryStore.rethrow(thrown.contents);
+    };
+    let ask = (act, settle) => {
+      let asked = {
+        wid: next(),
+        era: undefined,
+        act: act,
+        settle: settle
+      };
+      acts.push(asked);
+      sendAct(asked);
     };
     let upsert = value => {
       let value$1 = Tilia.tilia(value);
@@ -595,17 +1215,11 @@ function shared(start, $staropt$star) {
       } else {
         base = undefined;
       }
-      Tilia.batch(() => {
-        binding.place(value$1);
-        write(rid, base, Primitive_option.some(TiliaQueryStore.snapshot(value$1)));
-      });
+      write(rid, base, Primitive_option.some(TiliaQueryStore.snapshot(value$1)), () => binding.place(value$1));
     };
     let remove = rid => {
       let base = Stdlib_Option.map(binding.item(rid), TiliaQueryStore.snapshot);
-      Tilia.batch(() => {
-        binding.removed([rid]);
-        write(rid, base, undefined);
-      });
+      write(rid, base, undefined, () => binding.removed([rid]));
     };
     let numbered = (rejection, request) => Stdlib_Option.forEach(numbers.contents.get(rejection), n => send(request(n)));
     return [
@@ -620,16 +1234,20 @@ function shared(start, $staropt$star) {
           };
           channel.finally(() => {
             TiliaQuerySchema.Dict.$$delete(finds, fid);
-            send({
-              TAG: "Close",
-              fid: fid
+            if (greeted.contents) {
+              return send({
+                TAG: "Close",
+                fid: fid
+              });
+            }
+          });
+          if (greeted.contents) {
+            return send({
+              TAG: "Find",
+              fid: fid,
+              query: query
             });
-          });
-          send({
-            TAG: "Find",
-            fid: fid,
-            query: query
-          });
+          }
         },
         forget: param => {},
         tick: () => {
@@ -650,15 +1268,18 @@ function shared(start, $staropt$star) {
       {
         upsert: upsert,
         remove: remove,
+        transaction: transaction,
         receive: {
-          changed: values => send({
+          changed: values => deliver(era => ({
             TAG: "Change",
+            era: era,
             values: values
-          }),
-          removed: ids => send({
+          })),
+          removed: ids => deliver(era => ({
             TAG: "Remove",
+            era: era,
             ids: ids
-          })
+          }))
         },
         status: status,
         retry: rejection => numbered(rejection, n => ({
@@ -668,7 +1289,30 @@ function shared(start, $staropt$star) {
         discard: rejection => numbered(rejection, n => ({
           TAG: "Discard",
           n: n
-        }))
+        })),
+        scopes: Tilia.tilia({
+          kept: Tilia.lift(match$2[0]),
+          keep: scope => ask({
+            TAG: "Keep",
+            scope: scope
+          }, param => {}),
+          release: scope => ask({
+            TAG: "Release",
+            scope: scope
+          }, param => {}),
+          drop: scope => ask({
+            TAG: "Drop",
+            scope: scope
+          }, param => {})
+        }),
+        clear: async () => {
+          let empty = new Promise((resolve, param) => ask("Clear", resolve));
+          dropWrites();
+          if (!await empty) {
+            return Stdlib_JsError.throwWithMessage("storage can still hold what was to be cleared");
+          }
+        },
+        _alone: (param, param$1) => {}
       }
     ];
   };

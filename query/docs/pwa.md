@@ -88,8 +88,8 @@ hide your changes.
 ## A new version of the app
 
 The app opens from the files it keeps, and gets the new ones meanwhile. The next
-opening, or a reload, shows the new version. Its worker then takes the outbox,
-the old one stops sending, and each old tab gets an event:
+opening, or a reload, shows the new version. Its worker waits until the old one has
+stopped, 5 seconds at most, and takes the outbox. Each old tab gets an event:
 
 ```typescript
 addEventListener("tilia-query:replaced", showReload);
@@ -104,6 +104,70 @@ they finish what they write.
 The worker cannot read a token that the page holds in memory. A cookie needs
 nothing. For another kind of session, the page sends it, for example with a
 `BroadcastChannel` that `setup.ts` listens to.
+
+## Keep a deck on the device
+
+A PWA remembers the answers to the queries it was asked. With `scopes` in the
+store, a person can keep a whole part of the data, such as a deck, and the app
+then answers any query in it with no network:
+
+```typescript
+// src/setup.ts, in Store.make
+scopes: {
+  // The scope that a query asks in.
+  scope: (query) => query.deck,
+  // Send what changed since `stamp`, then each change.
+  follow: (deck, stamp, channel) => {
+    const feed = server.follow(deck, stamp);
+    feed.onWhole(({ cards, stamp }) => channel.whole(cards, stamp));
+    feed.onChanges(({ cards, left, stamp }) => channel.changes(cards, left, stamp));
+    feed.onLive(channel.live);
+    feed.onRefused(channel.lost);
+    feed.onClose(channel.end);
+    channel.finally(feed.close);
+  },
+},
+```
+
+```typescript
+// The page. `scopes` is absent when the store runs in the page.
+store.scopes?.keep("spanish");
+store.scopes?.kept.spanish; // "partial", then "local" or "fresh"
+store.scopes?.release("spanish");
+```
+
+Give all the follows one connection. A card that moves between two kept decks is
+in the messages of both, and over two connections the older one can arrive last.
+The page imports `setup.ts` too, so open the connection in `follow`, not when the
+file loads.
+
+`pwa-app-ts` has a small `follow` and its server. The rules of each call are in the
+[reference](https://tiliajs.dev/query/api.html#scope-config-type).
+
+## What the server pushes
+
+`store.receive` of a page reaches the worker, but every tab would pass on the same
+message. To listen one time, take the store where it is made, in the worker:
+
+```typescript
+// src/setup.ts
+const cards = Store.make<Card, DeckQuery>({ find, upsert, remove, persist, scopes });
+
+store: (schema, binding) => {
+  const [source, store] = cards(schema, binding);
+  server.onPush(store.receive.changed);
+  return [source, store];
+},
+```
+
+`store.scopes` is absent here. It is for the page.
+
+## Sign out
+
+`await store.clear()` empties the store for every tab. Before it, the worker must
+forget the session: an open view asks again at once, and the rows come back if the
+session still works. Then leave the page. The
+[reference](https://tiliajs.dev/query/api.html#clear) has the whole order.
 
 ## What to know
 
@@ -134,5 +198,8 @@ const worker = () =>
 
 const [query, store] = make({ ...setup, store: shared(worker, showReload) });
 ```
+
+The URL of the worker must change when its code changes, or a new page can reach
+an old worker. Vite puts a hash in it.
 
 The service worker and the manifest are then yours to write.

@@ -38,9 +38,7 @@ const merge = (change: Change<Claim>, remote: Claim): boolean => {
       return true;
     }
     case "removed":
-      if (change.base.id !== remote.id) return false;
-      Object.assign(change.base, remote);
-      return true;
+      return change.base.id === remote.id;
   }
 };
 

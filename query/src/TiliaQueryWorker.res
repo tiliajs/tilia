@@ -18,31 +18,55 @@ type worker = {port: port}
 
 // === The wire
 
+/** What this side of the wire understands. Raise it when a message changes so
+ that the other side would read it wrong: see `TECHNICAL.md`. */
+let wire = 1
+
 /** A write a page made. With no `value` it is a remove. `base` is the row the
  page showed when the person wrote: the worker may hold a newer one. */
-type write<'a> = {wid: string, id: string, base?: 'a, value?: 'a}
+type write<'a> = {id: string, base?: 'a, value?: 'a}
+
+/** The writes that a page made together: one, or all those of a transaction. */
+type made<'a> = {wid: string, writes: array<write<'a>>}
 
 type numbered<'a> = {n: int, rejection: TiliaQueryStore.rejection<'a>}
 
+/** What a page asks of the store, and asks again until a worker answers. All can
+ be done two times. */
+type act = Keep({scope: string}) | Release({scope: string}) | Drop({scope: string}) | Clear
+
+// What brings data has the era that its page knew. The store changes its era at
+// each `clear`, and takes nothing from the one before.
 type request<'query, 'a> =
   | Find({fid: string, query: 'query})
   | Close({fid: string})
-  | Write({write: write<'a>})
-  | Change({values: array<'a>})
-  | Remove({ids: array<string>})
+  | Write({era: string, made: made<'a>})
+  | Act({era: string, wid: string, act: act})
+  | Change({era: string, values: array<'a>})
+  | Remove({era: string, ids: array<string>})
   | Retry({n: int})
   | Discard({n: int})
   | Tick
   | Bye
 
+// An era is the time of a `clear`. A worker can come back to an earlier one, when
+// storage did not keep the last.
+let time = era => era->Float.fromString->Option.getOr(0.0)
+
 type reply<'a> =
+  /** First at each connection, and again after each `clear`. A page that does not
+   know the number reads nothing else. */
+  | Era({wire: int, era: string})
   | Online({online: bool})
   | Answer({fid: string, claim: claim, values: array<'a>})
   | Fail({fid: string, message: string})
   | Changed({values: array<'a>})
   | Removed({ids: array<string>})
   | Status({pending: int, rejected: array<numbered<'a>>})
+  | Scopes({kept: dict<claim>})
   | Stored({wid: string})
+  /** The end of a `clear`. Not `empty`: storage can still hold something. */
+  | Cleared({wid: string, empty: bool})
   | Alive
   | Lost
   | Replaced
@@ -64,17 +88,22 @@ type page = {
   mutable known: bool,
 }
 
-type host<'a> = {
+type host<'query, 'a> = {
   connect: port => unit,
   tick: unit => unit,
-  write: write<'a> => unit,
-  stored: string => unit,
-  replace: (write<'a> => unit) => unit,
+  /** Take a write or an act, from a page or from the worker before. */
+  take: (request<'query, 'a>, reply<'a> => unit) => unit,
+  /** Pass on what the worker after this one says. */
+  tell: reply<'a> => unit,
+  /** Resolves when nothing of this worker is written any more. */
+  replace: (request<'query, 'a> => unit) => promise<unit>,
 }
 
 let host = (
   config: TiliaQuery.config<'query, 'a, TiliaQueryStore.t<'a>>,
-): host<'a> => {
+  ~announce: string => unit,
+  ~lost: unit => unit,
+): host<'query, 'a> => {
   let now = switch config.now {
   | Some(now) => now
   | None => () => Date.now()
@@ -127,6 +156,20 @@ let host = (
           binding.place(value)
           broadcast(Changed({values: [value]}))
         },
+        clear: binding.clear,
+        remember: () => {
+          let putBack = binding.remember()
+          rows => {
+            putBack(rows)
+            rows->Map.forEachWithKey((row, rid) =>
+              switch row {
+              | Some(row) => broadcast(Changed({values: [row]}))
+              | None => broadcast(Removed({ids: [rid]}))
+              }
+            )
+          }
+        },
+        alone: true,
       },
     )
     (source, (store, source.online, binding))
@@ -170,10 +213,7 @@ let host = (
   })
 
   let clearStatus = Tilia.watch(status, broadcast)
-  let clearOnline = Tilia.watch(
-    () => online.value,
-    online => broadcast(Online({online: online})),
-  )
+  let clearOnline = Tilia.watch(() => online.value, online => broadcast(Online({online: online})))
 
   let answer = (page, fid, result) =>
     switch result {
@@ -183,13 +223,110 @@ let host = (
     | NoData(_) => post(page, Answer({fid, claim: Partial, values: []}))
     }
 
+  let letGo = page =>
+    page.finds->Dict.forEachWithKey(((_, close), fid) => {
+      close()
+      page.finds->Dict.delete(fid)
+    })
+
   let forget = page => {
     page.known = false
-    page.finds->Dict.forEach(((_, close)) => close())
+    letGo(page)
     switch pages->Array.indexOf(page) {
     | -1 => ()
     | i => pages->Array.splice(~start=i, ~remove=1, ~insert=[])
     }
+  }
+
+  let replacement = ref(None)
+
+  // No era before the store knows its own, nor while it clears. What arrives then
+  // waits here.
+  let era = ref(None)
+  // Asked before our last `clear`. A later era comes from one that storage lost.
+  let past = asked => era.contents->Option.mapOr(true, now => time(asked) < time(now))
+  let reading = ref(false)
+  let waiting: array<unit => unit> = []
+  let rec resume = () =>
+    if era.contents !== None && !reading.contents {
+      switch waiting->Array.shift {
+      | Some(job) =>
+        job()
+        resume()
+      | None => ()
+      }
+    }
+  let inTurn = job => {
+    waiting->Array.push(job)
+    resume()
+  }
+  let learn = now => {
+    era := Some(now)
+    // A `clear` takes the answer of a read away.
+    reading := false
+    broadcast(Era({wire, era: now}))
+    resume()
+  }
+  let alone = store._alone(now =>
+    if replacement.contents === None {
+      learn(now)
+      announce(now)
+    } else if era.contents === None {
+      // A `clear` that ends after another worker came. That one says the era.
+      learn(now)
+    }
+  , ~lost)
+  let safe = () => alone->Option.mapOr(Promise.resolve(true), ({safe}) => safe())
+
+  // Many changes make one message. While it waits, the list is not read: with
+  // many decks, that is too slow to do at each change.
+  let grouped = ref(false)
+  let clearScopes = ref(() => ())
+  let rec watchScopes = (scopes: TiliaQueryStore.scopes) =>
+    clearScopes :=
+      Tilia.watch(
+        () => grouped.contents ? [] : scopes.kept->Dict.entries,
+        _ =>
+          if !grouped.contents {
+            grouped := true
+            setTimeout(() => {
+              grouped := false
+              clearScopes.contents()
+              if replacement.contents === None {
+                broadcast(Scopes({kept: scopes.kept}))
+                watchScopes(scopes)
+              }
+            }, 50)->ignore
+          },
+      )
+  let scopes = alone->Option.flatMap(({?scopes}) => scopes)
+  scopes->Option.forEach(watchScopes)
+
+  // The last `clear` of this worker. A page that asks for one of an era that is
+  // over asks how that one ended.
+  let cleared = ref(Promise.resolve(true))
+  let clear = () => {
+    era := None
+    // An open find would ask again at once, also for a page that is gone.
+    pages->Array.forEach(letGo)
+    cleared := store.clear()->Promise.then(async () => true)->Promise.catch(async _ => false)
+  }
+
+  // The page had not heard that its last write was refused. This one has it too,
+  // takes its rejection away, and starts from the same row, or from none.
+  let started = ({?base} as made: write<'a>) => {
+    let shown = edited => sortedStringify(Some(edited)) === sortedStringify(base)
+    store.status.rejected
+    ->Array.findMap(rejection =>
+      switch rejection {
+      | UpdateFailed({base, edited}) | UpdateConflict({base, edited}) if shown(edited) =>
+        Some({...made, base})
+      | CreateFailed({edited}) | CreateConflict({edited}) if shown(edited) =>
+        Some({...made, base: ?None})
+      | _ => None
+      }
+    )
+    ->Option.getOr(made)
   }
 
   let write = ({id, ?base, ?value}: write<'a>) => {
@@ -220,10 +357,118 @@ let host = (
     }
   }
 
-  let replacement = ref(None)
+  // What a page hears about its writes, and what goes to another worker, keep the
+  // order of the writes.
+  let order = ref(Promise.resolve())
+  let inOrder = job => order := order.contents->Promise.then(job)
+
+  let rec take = (request, answer) =>
+    switch (replacement.contents, request) {
+    // Another worker has the outbox. Writes and acts go to it until this page
+    // reloads; there is nothing left here to read.
+    | (Some(forward), _) => inOrder(async () => forward(request))
+    | (None, Write({era: asked, made: {wid, writes}})) =>
+      let stored = () => answer(Stored({wid: wid}))
+      if past(asked) {
+        stored()
+      } else {
+        // The first write of each row starts from what the page showed, the next
+        // ones from the write before.
+        let first = Set.make()
+        let missing = []
+        let writes = writes->Array.map(made =>
+          if first->Set.has(made.id) {
+            made
+          } else {
+            first->Set.add(made.id)
+            let made = started(made)
+            if made.base !== None && rows.item(made.id) === None {
+              missing->Array.push(made.id)
+            }
+            made
+          }
+        )
+        let run = () => {
+          switch writes {
+          | [made] => write(made)
+          | _ => store.transaction(() => writes->Array.forEach(write))
+          }
+          // Not stored: another worker took the storage, and it gets the writes.
+          let safe = safe()
+          inOrder(async () =>
+            if await safe {
+              stored()
+            } else {
+              replacement.contents->Option.forEach(forward => forward(request))
+            }
+          )
+        }
+        switch alone {
+        // This worker has not read these rows yet, or they left the device.
+        | Some({late}) if missing->Array.length > 0 =>
+          reading := true
+          late(missing, found =>
+            if replacement.contents === None {
+              found->Array.forEach(row => row->Option.forEach(rows.place))
+              run()
+            } else {
+              take(request, answer)
+            }
+          )
+          // Also after an error of the app: the other requests wait for this one.
+          ->Promise.finally(() => {
+            reading := false
+            resume()
+          })
+          ->ignore
+        | _ => run()
+        }
+      }
+    | (None, Act({wid, era: asked, act: Clear})) =>
+      if !past(asked) {
+        clear()
+      }
+      cleared.contents
+      ->Promise.then(async empty =>
+        if !(await safe()) {
+          take(request, answer)
+        } else if replacement.contents === None {
+          // If not, the worker after this one has the rows in memory: it clears too.
+          answer(Cleared({wid, empty}))
+        }
+      )
+      ->ignore
+    | (None, Act({wid, era: asked, act})) =>
+      switch alone {
+      | Some({scopes, settled}) if !past(asked) =>
+        switch act {
+        | Keep({scope}) => scopes.keep(scope)
+        | Release({scope}) => scopes.release(scope)
+        | Drop({scope}) => scopes.drop(scope)
+        | Clear => ()
+        }
+        settled()
+        ->Promise.then(safe)
+        ->Promise.thenResolve(_ =>
+          // A store that another worker replaced can have done it too late.
+          replacement.contents === None ? answer(Stored({wid: wid})) : take(request, answer)
+        )
+        ->ignore
+      | _ =>
+        answer(Stored({wid: wid}))
+        if scopes === None {
+          Console.error(
+            "`keep`, `release` and `drop` need `scopes` in the configuration of the store",
+          )
+        }
+      }
+    | _ => ()
+    }
 
   let serve = (page, request) =>
     switch request {
+    | Write(_) | Act(_) => take(request, reply => post(page, reply))
+    | _ if replacement.contents !== None => ()
     | Find({fid, query: asked}) =>
       let read = () => query.array(asked)
       let close = Tilia.watch(read, result => answer(page, fid, result))
@@ -236,50 +481,40 @@ let host = (
         page.finds->Dict.delete(fid)
       | Null | Undefined => ()
       }
-    | Write({write: made}) =>
-      write(made)
-      post(page, Stored({wid: made.wid}))
+    | Change({era: asked}) | Remove({era: asked}) if past(asked) => ()
     | Change({values}) => store.receive.changed(values)
     | Remove({ids}) => store.receive.removed(ids)
     | Retry({n}) => rejectionOf(n)->Option.forEach(store.retry)
     | Discard({n}) => rejectionOf(n)->Option.forEach(store.discard)
-    | Tick => post(page, Alive)
+    | Tick => ()
     | Bye => forget(page)
     }
 
   let handle = (page, request) => {
     page.heardAt = now()
-    switch replacement.contents {
-    // Another worker has the outbox. Writes go to it until this page reloads;
-    // there is nothing left here to read.
-    | Some(forward) =>
-      switch request {
-      | Write({write}) => forward(write)
-      | Tick => post(page, Alive)
-      | _ => ()
-      }
-    | None =>
-      if page.known {
-        serve(page, request)
-      } else {
-        post(page, Lost)
-      }
+    switch request {
+    | _ if !page.known => post(page, Lost)
+    | Tick => post(page, Alive)
+    | _ => inTurn(() => serve(page, request))
     }
   }
 
   {
-    connect: port => {
-      let page = {port, finds: Dict.make(), heardAt: now(), known: true}
-      pages->Array.push(page)
-      if replacement.contents === None {
-        post(page, Online({online: online.value}))
-        post(page, status())
-      } else {
-        post(page, Replaced)
-      }
-      port.onmessage = message =>
-        decode(message["data"])->Array.forEach(request => handle(page, request))
-    },
+    connect: port =>
+      inTurn(() => {
+        let page = {port, finds: Dict.make(), heardAt: now(), known: true}
+        pages->Array.push(page)
+        era.contents->Option.forEach(era => post(page, Era({wire, era})))
+        if replacement.contents === None {
+          post(page, Online({online: online.value}))
+          post(page, status())
+          scopes->Option.forEach(({kept}) => post(page, Scopes({kept: kept})))
+        } else {
+          post(page, Replaced)
+        }
+        port.onmessage = message =>
+          decode(message["data"])->Array.forEach(request => handle(page, request))
+      }),
     tick: () =>
       if replacement.contents === None {
         query.tick()
@@ -288,15 +523,25 @@ let host = (
         let limit = now() - memory
         pages->Array.filter(page => page.heardAt < limit)->Array.forEach(forget)
       },
-    write,
-    stored: wid => broadcast(Stored({wid: wid})),
-    replace: forward => {
+    take: (request, answer) => inTurn(() => take(request, answer)),
+    tell: reply =>
+      switch reply {
+      | Era({era}) => learn(era)
+      | _ => broadcast(reply)
+      },
+    replace: async forward => {
       replacement := Some(forward)
       clearStatus()
       clearOnline()
-      pages->Array.forEach(page => page.finds->Dict.forEach(((_, close)) => close()))
+      clearScopes.contents()
+      pages->Array.forEach(letGo)
       query.dispose()
       broadcast(Replaced)
+      (await cleared.contents)->ignore
+      switch alone {
+      | Some({stop}) => await stop()
+      | None => ()
+      }
     },
   }
 }
@@ -312,25 +557,40 @@ function onConnect(connect) {
   globalThis.onconnect = (event) => connect(event.ports[0]);
 }`)
 
-/** Take the name from whoever has it. `taken` runs once it is ours, `lost`
- when a later worker takes it in turn. */
-let own: (string, unit => unit, unit => unit) => unit = %raw(`
+/** Take the name from whoever has it. `taken` runs once it is ours, `lost` if
+ another worker steals it. Answers with what gives it up. The one that has it ends
+ its work first: a `clear` of 10,000 rows can take 2.4 s. One that the browser froze
+ never answers, so its name is stolen after 5 s. */
+let own: (string, unit => unit, unit => unit) => unit => unit = %raw(`
 function own(name, taken, lost) {
-  navigator.locks
-    .request(name, {steal: true}, () => {
+  let held = false, free;
+  const limit = new AbortController();
+  const ask = (options) =>
+    navigator.locks.request(name, options, () => {
+      held = true;
+      clearTimeout(timer);
       taken();
-      return new Promise(() => {});
-    })
+      return new Promise((resolve) => (free = resolve));
+    });
+  const timer = setTimeout(() => limit.abort(), 5000);
+  ask({signal: limit.signal})
+    .catch((error) => held ? Promise.reject(error) : ask({steal: true}))
     .catch(lost);
+  return () => free();
 }`)
 
-/** What two workers of one app say to each other. */
+/** What two workers of one app say to each other. They can be of different
+ versions, and hear each other only with the same `wire`. */
 type relay<'a> =
-  | Forward({write: write<'a>})
+  | Forward({era: string, made: made<'a>})
+  | Ask({era: string, wid: string, act: act})
   | Kept({wid: string})
+  | Ended({wid: string, empty: bool})
+  | Now({era: string})
 
 let serve = (config, ~name) => {
   let hosted = ref(None)
+  let gone = ref(false)
   let early: array<port> = []
   onConnect(port =>
     switch hosted.contents {
@@ -339,35 +599,87 @@ let serve = (config, ~name) => {
     }
   )
   let name = `@tilia/query ${name}`
-  let relay = channel(name)
+  // Every version knows this one: whatever it says, the worker that has the name
+  // gives it up.
+  let leave = channel(name)
+  let relay = channel(`${name} ${wire->Int.toString}`)
+  let say = said => relay.say(encode([said]))
+  let listen = hear => relay.hear = message => decode(message["data"])->Array.forEach(hear)
+  let lost = ref(() => ())
   // Built only once the name is ours: building reads the outbox, and the
   // worker it belonged to must have stopped sending it.
   let taken = () => {
-    let host = host(config)
-    relay.hear = message =>
-      decode(message["data"])->Array.forEach(said =>
-        switch said {
-        | Forward({write}) =>
-          host.write(write)
-          relay.say(encode([Kept({wid: write.wid})]))
-        | Kept(_) => ()
-        }
-      )
+    let announced = ref(false)
+    let host = host(
+      config,
+      ~announce=era => {
+        announced := true
+        say(Now({era: era}))
+      },
+      ~lost=() => lost.contents(),
+    )
+    let answer = reply =>
+      switch reply {
+      | Stored({wid}) => say(Kept({wid: wid}))
+      | Cleared({wid, empty}) => say(Ended({wid, empty}))
+      | _ => ()
+      }
+    listen(said =>
+      switch said {
+      // At the first `Now`, an old page sends again all that has no answer. Taken
+      // before it, a write would go over one that the page made later.
+      | Forward(_) | Ask(_) if !announced.contents => ()
+      | Forward({era, made}) => host.take(Write({era, made}), answer)
+      | Ask({era, wid, act}) => host.take(Act({era, wid, act}), answer)
+      | Kept(_) | Ended(_) | Now(_) => ()
+      }
+    )
     hosted := Some(host)
     early->Array.forEach(host.connect)
   }
-  let lost = () =>
-    hosted.contents->Option.forEach(host => {
-      relay.hear = message =>
-        decode(message["data"])->Array.forEach(said =>
-          switch said {
-          | Kept({wid}) => host.stored(wid)
-          | Forward(_) => ()
-          }
-        )
-      host.replace(write => relay.say(encode([Forward({write: write})])))
-    })
-  own(name, taken, lost)
+  let leaveIt = async () =>
+    switch hosted.contents {
+    | Some(host) if !gone.contents =>
+      gone := true
+      listen(said =>
+        switch said {
+        | Kept({wid}) => host.tell(Stored({wid: wid}))
+        | Ended({wid, empty}) => host.tell(Cleared({wid, empty}))
+        | Now({era}) => host.tell(Era({wire, era}))
+        | Forward(_) | Ask(_) => ()
+        }
+      )
+      await host.replace(request =>
+        switch request {
+        | Write({era, made}) => say(Forward({era, made}))
+        | Act({era, wid, act}) => say(Ask({era, wid, act}))
+        | _ => ()
+        }
+      )
+    | _ => ()
+    }
+  lost := (() => leaveIt()->ignore)
+  leave.say("leave")
+  // Asked while it waits for the name itself, it leaves as soon as it has it.
+  let asked = ref(false)
+  let free = ref(() => ())
+  let go = () =>
+    if asked.contents && hosted.contents !== None && !gone.contents {
+      leaveIt()->Promise.thenResolve(() => free.contents())->ignore
+    }
+  leave.hear = _ => {
+    asked := true
+    go()
+  }
+  free :=
+    own(
+      name,
+      () => {
+        taken()
+        go()
+      },
+      () => leaveIt()->ignore,
+    )
   () => hosted.contents->Option.forEach(host => host.tick())
 }
 
@@ -379,6 +691,10 @@ type find<'query, 'a> = {
   /** The worker said `fresh`: it keeps the answer so, as a live source does. */
   mutable live: bool,
 }
+
+/** An act that no worker answered yet. A `clear` keeps the era it was asked in,
+ so it never deletes what came after another one. */
+type asked = {wid: string, mutable era: option<string>, act: act, settle: bool => unit}
 
 let shared = (start: unit => worker, ~replaced: unit => unit=() => ()) =>
   (schema: schema<'query, 'a>, binding: TiliaQueryEngine.binding<'a>) => {
@@ -395,13 +711,28 @@ let shared = (start: unit => worker, ~replaced: unit => unit=() => ()) =>
     }
 
     let finds: dict<find<'query, 'a>> = Dict.make()
+    let (held, setHeld) = Tilia.signal(0)
     // Writes the worker has not said it holds, oldest first. They stand over
     // whatever it says meanwhile, and go again if it stops.
-    let writes: array<write<'a>> = []
+    let sent: array<made<'a>> = []
+    let writes = () => sent->Array.flatMap(({writes}) => writes)
+    let count = () => setHeld(writes()->Array.length)
+    let letGo = (made: made<'a>) => {
+      sent->Array.splice(~start=sent->Array.indexOf(made), ~remove=1, ~insert=[])
+      count()
+    }
+    // The transaction that runs, with each row it wrote as it was before.
+    let running: ref<option<(made<'a>, Map.t<string, option<'a>>)>> = ref(None)
     // What it said meanwhile about those rows: one row, or none if it went.
     let later: dict<array<'a>> = Dict.make()
+    let acts: array<asked> = []
+    // Deliveries from before the first word of a worker.
+    let early: array<string => request<'query, 'a>> = []
 
-    let (held, setHeld) = Tilia.signal(0)
+    // The era this page knows: none before the first word of a worker.
+    let era = ref(None)
+    let (kept, setKept) = Tilia.signal(Dict.make())
+
     let (queued, setQueued) = Tilia.signal(0)
     let status: TiliaQueryStore.status<'a> = Tilia.tilia({
       TiliaQueryStore.pending: Tilia.computed(() => held.value + queued.value),
@@ -411,6 +742,9 @@ let shared = (start: unit => worker, ~replaced: unit => unit=() => ()) =>
 
     let port: ref<option<port>> = ref(None)
     let silent = ref(false)
+    // This connection said its era. Before that the page asks nothing: the worker
+    // can be of another version.
+    let greeted = ref(false)
     let old = ref(false)
 
     let send = request =>
@@ -419,10 +753,27 @@ let shared = (start: unit => worker, ~replaced: unit => unit=() => ()) =>
       | None => ()
       }
 
-    let writing = rid => writes->Array.some(write => write.id === rid)
+    let tell = (request: string => request<'query, 'a>) =>
+      if greeted.contents {
+        era.contents->Option.forEach(era => send(request(era)))
+      }
+    let sendWrite = made => tell(era => Write({era, made}))
+    let sendAct = ({wid, act} as asked) =>
+      tell(now => {
+        let era = asked.era->Option.getOr(now)
+        asked.era = Some(era)
+        Act({era, wid, act})
+      })
+    let deliver = request =>
+      if greeted.contents {
+        tell(request)
+      } else {
+        early->Array.push(request)
+      }
 
-    let overlay = (query, values) =>
-      writes->Arr.reduce((values, {id: wid, ?value}) => {
+    let writing = rid => writes()->Array.some(write => write.id === rid)
+
+    let overlay = (query, values) => writes()->Arr.reduce((values, {id: wid, ?value}) => {
         let others = values->Array.filter(v => id(v) !== wid)
         switch (value, binding.item(wid)) {
         // The live row, so a kept reference survives the answer.
@@ -440,21 +791,31 @@ let shared = (start: unit => worker, ~replaced: unit => unit=() => ()) =>
       | rows => binding.changed(rows)
       }
 
+    let settled = (wid, empty) =>
+      acts
+      ->Array.find(asked => asked.wid === wid)
+      ->Option.forEach(asked => {
+        acts->Array.splice(~start=acts->Array.indexOf(asked), ~remove=1, ~insert=[])
+        asked.settle(empty)
+      })
+
     let stored = wid => {
-      switch writes->Array.find(write => write.wid === wid) {
-      | None => ()
-      | Some(write) =>
-        writes->Array.splice(~start=writes->Array.indexOf(write), ~remove=1, ~insert=[])
-        setHeld(writes->Array.length)
-        if !writing(write.id) {
-          switch later->Dict.get(write.id) {
-          | Value(rows) =>
-            later->Dict.delete(write.id)
-            settle(write.id, rows)
-          | Null | Undefined => ()
+      settled(wid, true)
+      sent
+      ->Array.find(made => made.wid === wid)
+      ->Option.forEach(made => {
+        letGo(made)
+        made.writes->Array.forEach(({id}) =>
+          if !writing(id) {
+            switch later->Dict.get(id) {
+            | Value(rows) =>
+              later->Dict.delete(id)
+              settle(id, rows)
+            | Null | Undefined => ()
+            }
           }
-        }
-      }
+        )
+      })
     }
 
     let rejected = (list: array<numbered<'a>>) => {
@@ -477,6 +838,43 @@ let shared = (start: unit => worker, ~replaced: unit => unit=() => ()) =>
       )
     }
 
+    let dropWrites = () => {
+      sent->Array.splice(~start=0, ~remove=sent->Array.length, ~insert=[])
+      later->Dict.clear
+      setHeld(0)
+    }
+
+    // The store was cleared. What this page still holds is of before. An act has
+    // its own era.
+    let forget = () => {
+      dropWrites()
+      early->Array.splice(~start=0, ~remove=early->Array.length, ~insert=[])
+      // An old worker says nothing more about these.
+      setQueued(0)
+      rejected([])
+      setKept(Dict.make())
+      binding.clear()
+    }
+
+    // At each connection, after a `clear`, and for an old tab when the worker of
+    // the new version starts. What has no answer yet is sent again.
+    let greet = now => {
+      let before = era.contents
+      let first = !greeted.contents
+      era := Some(now)
+      greeted := true
+      if before->Option.mapOr(false, before => time(now) > time(before)) {
+        forget()
+      }
+      if first {
+        finds->Dict.forEachWithKey(({query}, fid) => send(Find({fid, query})))
+      }
+      sent->Array.forEach(sendWrite)
+      acts->Array.forEach(sendAct)
+      early->Array.forEach(tell)
+      early->Array.splice(~start=0, ~remove=early->Array.length, ~insert=[])
+    }
+
     let rec open_ = () => {
       switch port.contents {
       | Some(port) =>
@@ -485,17 +883,31 @@ let shared = (start: unit => worker, ~replaced: unit => unit=() => ()) =>
         port.close()
       | None => ()
       }
+      greeted := false
+      silent := false
       // Another worker counts its own rejections.
       numbers := WeakMap.make()
       let opened = start().port
       port := Some(opened)
       opened.onmessage = message =>
-        Tilia.batch(() => decode(message["data"])->Array.forEach(receive))
-      writes->Array.forEach(write => send(Write({write: write})))
-      finds->Dict.forEachWithKey(({query}, fid) => send(Find({fid, query})))
+        Tilia.batch(() =>
+          decode(message["data"])->Array.forEach(reply =>
+            // A reply can close the port.
+            if port.contents === Some(opened) {
+              receive(reply)
+            }
+          )
+        )
     }
     and receive = reply =>
       switch reply {
+      | Era({wire: theirs, era}) if theirs === wire => greet(era)
+      // A worker of another version: what this page has not sent waits in it.
+      | Era(_) =>
+        port.contents->Option.forEach(port => port.close())
+        port := None
+        greeted := false
+        receive(Replaced)
       | Online({online}) => setOnline(online)
       | Answer({fid, claim, values}) =>
         switch finds->Dict.get(fid) {
@@ -536,7 +948,9 @@ let shared = (start: unit => worker, ~replaced: unit => unit=() => ()) =>
       | Status({pending, rejected: list}) =>
         setQueued(pending)
         rejected(list)
+      | Scopes({kept}) => setKept(kept)
       | Stored({wid}) => stored(wid)
+      | Cleared({wid, empty}) => settled(wid, empty)
       | Alive => silent := false
       | Lost => open_()
       | Replaced =>
@@ -546,12 +960,65 @@ let shared = (start: unit => worker, ~replaced: unit => unit=() => ()) =>
 
     open_()
 
-    let write = (rid, base, value) => {
-      let write = {wid: next(), id: rid, ?base, ?value}
-      writes->Array.push(write)
-      setHeld(writes->Array.length)
-      send(Write({write: write}))
+    let add = (made: made<'a>, write) => {
+      made.writes->Array.push(write)
+      count()
     }
+    let write = (rid, ~base=?, ~value=?, show) =>
+      Tilia.batch(() => {
+        let write = {id: rid, ?base, ?value}
+        switch running.contents {
+        | Some((made, rows)) =>
+          if !(rows->Map.has(rid)) {
+            rows->Map.set(rid, binding.item(rid))
+          }
+          show()
+          add(made, write)
+        | None =>
+          show()
+          let made = {wid: next(), writes: []}
+          sent->Array.push(made)
+          add(made, write)
+          sendWrite(made)
+        }
+      })
+
+    // One message, at the end. An exception takes the rows back.
+    let transaction = job =>
+      if running.contents !== None {
+        job()
+      } else {
+        let thrown = ref(None)
+        Tilia.batch(() => {
+          let made = {wid: next(), writes: []}
+          let rows = Map.make()
+          let putBack = binding.remember()
+          sent->Array.push(made)
+          running := Some((made, rows))
+          thrown := TiliaQueryStore.attempt(job)
+          running := None
+
+          // A `clear` takes it away.
+          if sent->Array.includes(made) {
+            if thrown.contents !== None {
+              letGo(made)
+              putBack(rows)
+            } else if made.writes->Array.length > 0 {
+              sendWrite(made)
+            } else {
+              letGo(made)
+            }
+          }
+        })
+        TiliaQueryStore.rethrow(thrown.contents)
+      }
+
+    let ask = (act, settle) => {
+      let asked = {wid: next(), era: None, act, settle}
+      acts->Array.push(asked)
+      sendAct(asked)
+    }
+    let choose = act => ask(act, _ => ())
 
     let upsert = value => {
       let value = Tilia.tilia(value)
@@ -561,18 +1028,12 @@ let shared = (start: unit => worker, ~replaced: unit => unit=() => ()) =>
       | Some(row) if row !== value => Some(TiliaQueryStore.snapshot(row))
       | _ => None
       }
-      Tilia.batch(() => {
-        binding.place(value)
-        write(rid, base, Some(TiliaQueryStore.snapshot(value)))
-      })
+      write(rid, ~base?, ~value=TiliaQueryStore.snapshot(value), () => binding.place(value))
     }
 
     let remove = rid => {
       let base = binding.item(rid)->Option.map(TiliaQueryStore.snapshot)
-      Tilia.batch(() => {
-        binding.removed([rid])
-        write(rid, base, None)
-      })
+      write(rid, ~base?, () => binding.removed([rid]))
     }
 
     let numbered = (rejection, request) =>
@@ -586,9 +1047,13 @@ let shared = (start: unit => worker, ~replaced: unit => unit=() => ()) =>
           finds->Dict.set(fid, {query, channel, live: false})
           channel.finally(() => {
             finds->Dict.delete(fid)
-            send(Close({fid: fid}))
+            if greeted.contents {
+              send(Close({fid: fid}))
+            }
           })
-          send(Find({fid, query}))
+          if greeted.contents {
+            send(Find({fid, query}))
+          }
         },
         forget: _ => (),
         tick: () =>
@@ -609,13 +1074,30 @@ let shared = (start: unit => worker, ~replaced: unit => unit=() => ()) =>
       {
         TiliaQueryStore.upsert,
         remove,
+        transaction,
         receive: {
-          changed: values => send(Change({values: values})),
-          removed: ids => send(Remove({ids: ids})),
+          changed: values => deliver(era => Change({era, values})),
+          removed: ids => deliver(era => Remove({era, ids})),
         },
         status,
         retry: rejection => numbered(rejection, n => Retry({n: n})),
         discard: rejection => numbered(rejection, n => Discard({n: n})),
+        scopes: Tilia.tilia({
+          TiliaQueryStore.kept: Tilia.lift(kept),
+          keep: scope => choose(Keep({scope: scope})),
+          release: scope => choose(Release({scope: scope})),
+          drop: scope => choose(Drop({scope: scope})),
+        }),
+        clear: async () => {
+          let empty = Promise.make((resolve, _) => ask(Clear, resolve))
+          // No worker has these yet, and the next one would send them first.
+          dropWrites()
+          if !(await empty) {
+            JsError.throwWithMessage("storage can still hold what was to be cleared")
+          }
+        },
+        // The storage belongs to the store of the worker.
+        _alone: (_, ~lost as _=?) => None,
       },
     )
   }

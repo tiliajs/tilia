@@ -32,6 +32,21 @@ function stripKind(value) {
   return JSON.stringify(entry);
 }`)
 
+// Runs fn without its logs and drops its errors, like an app that goes on. An
+// answer of the remote comes in a promise: its error has no handler.
+let survive: (unit => unit) => promise<unit> = %raw(`async fn => {
+  const error = console.error;
+  const handlers = process.listeners("unhandledRejection");
+  const ignore = () => {};
+  console.error = ignore;
+  process.removeAllListeners("unhandledRejection").on("unhandledRejection", ignore);
+  try { fn() } catch {}
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  process.off("unhandledRejection", ignore);
+  handlers.forEach((handler) => process.on("unhandledRejection", handler));
+  console.error = error;
+}`)
+
 // Table cells arrive as strings. `version` is a number on the server, so a
 // row crossing into or out of it has to be converted.
 @val external asFloat: 'a => float = "Number"
@@ -56,6 +71,8 @@ given1("an {string} training app", ({step}, status: string) => {
   let network = Network.make()
   let papabase = Papabase.make(network)
   let dexme = Dexme.make()
+  let disk = Disk.make()
+  let index = Disk.make()
   let live = Live.make(network)
   let push = Push.make()
   let rules = Rules.make()
@@ -67,9 +84,11 @@ given1("an {string} training app", ({step}, status: string) => {
   // Two handles now: the query object, and whatever the store offers beside
   // it. Refs so "I restart the app" can rebuild both on the same stores.
   let indexed = ref(false)
+  let certain = ref(true)
   let merging = ref(Recorded)
   let (cards_, store_) = make(
     ~dexme,
+    ~disk,
     ~live,
     ~push,
     ~rules,
@@ -140,7 +159,10 @@ given1("an {string} training app", ({step}, status: string) => {
     cards.contents.dispose()
     let (next, nextStore) = make(
       ~dexme,
+      ~disk,
       ~indexed=indexed.contents,
+      ~index,
+      ~certain=certain.contents,
       ~live,
       ~push,
       ~rules,
@@ -221,6 +243,25 @@ given1("an {string} training app", ({step}, status: string) => {
 
   step("the remote stops rejecting {string}", (id: string) => rules.rejects->Dict.delete(id))
 
+  step("the remote checks the version that a write started from", () =>
+    rules.held = Some(id => papabase._select(card => card.id === id)->Array.get(0))
+  )
+
+  step("the remote writes into the base of a push", () => push.careless = true)
+
+  let sentBase = id =>
+    push.sent
+    ->Dict.get(id)
+    ->Option.getOrThrow(~message=`no push of "${id}"`)
+    ->Rules.opBase
+
+  step("the push of {string} should start from", (id: string, table: array<array<string>>) => {
+    let expected: array<card> = toRecords(table)
+    expect(sentBase(id)).toMatchObject(expected->Array.get(0))
+  })
+
+  step("the push of {string} should have no base", (id: string) => expect(sentBase(id)).toBe(None))
+
   step("the remote replies out of order", () => rules.reversed = true)
 
   step("the remote is transient from {string}", (id: string) => rules.transientFrom = Some(id))
@@ -234,11 +275,16 @@ given1("an {string} training app", ({step}, status: string) => {
     expect(push.attempts).toBe(count->Float.toInt)
   )
 
+  step("push {number} should have {string}", (n: float, ids: string) =>
+    expect(push.batches->Array.get(n->Float.toInt - 1)).toBe(Some(ids))
+  )
+
   // Observe like a UI binding would: the callback re-runs whenever the
   // query result changes, keeping `view` in sync.
   let openDeck = query => {
     opened := #deck
-    closeDeck := Tilia.observe(() => {
+    closeDeck :=
+      Tilia.observe(() => {
         view := cards.contents.array(query)
         // Read inside the observer, like a view that renders each field.
         switch view.contents {
@@ -293,8 +339,10 @@ given1("an {string} training app", ({step}, status: string) => {
 
   // What the last run of the observer read. `view` holds live rows, so it
   // cannot tell a row that changed from a view that was told.
-  step("the screen should show {string}", (row: string) =>
-    expect(painted.contents).toContain(row)
+  step("the screen should show {string}", (row: string) => expect(painted.contents).toContain(row))
+
+  step("the screen should not show {string}", (row: string) =>
+    expect(painted.contents->Array.includes(row)).toBe(false)
   )
 
   step("I should see loading", () =>
@@ -371,20 +419,20 @@ given1("an {string} training app", ({step}, status: string) => {
   // The entry as a version before remote snapshots wrote it.
   step("the stored rejection for {string} has no remote", (id: string) => {
     let key = DexmeKv.kvKey(~tag="rejection", ~key=id)
-    dexme.entries._select(entry => entry.key === key)->Array.forEach(entry =>
-      dexme.entries.put({key, value: stripRemote(entry.value)})->ignore
+    dexme.entries._select(entry => entry.key === key)->Array.forEach(
+      entry => dexme.entries.put({key, value: stripRemote(entry.value)})->ignore,
     )
   })
 
   // The entry as a version before kinds wrote it.
   step("the stored rejection for {string} has no kind", (id: string) => {
     let key = DexmeKv.kvKey(~tag="rejection", ~key=id)
-    dexme.entries._select(entry => entry.key === key)->Array.forEach(entry =>
-      dexme.entries.put({key, value: stripKind(entry.value)})->ignore
+    dexme.entries._select(entry => entry.key === key)->Array.forEach(
+      entry => dexme.entries.put({key, value: stripKind(entry.value)})->ignore,
     )
   })
 
-    step("the local store holds nothing", () => expect(storedRows()->Array.length).toBe(0))
+  step("the local store holds nothing", () => expect(storedRows()->Array.length).toBe(0))
 
   // A query the store has no record of: it can scan its rows, but it cannot
   // know whether the query has rows it has never seen.
@@ -392,6 +440,19 @@ given1("an {string} training app", ({step}, status: string) => {
     dexme.entries._select(
       entry => entry.key->String.startsWith(DexmeKv.prefix("query")),
     )->Array.forEach(entry => dexme.entries.delete(entry.key)->ignore)
+  )
+
+  // A build without a worker: each tab has its own store over one storage, and
+  // writes there what the remote answers.
+  step("another tab stores", (table: array<array<string>>) =>
+    toRecords(table)->Array.forEach(
+      (card: card) =>
+        DexmeKv.make(dexme).set(
+          ~tag=TiliaQuery.Store.rowTag,
+          ~key=card.id,
+          JSON.stringifyAny(card),
+        ),
+    )
   )
 
   // Rebuilt with no keyspace of its own: the store falls back to memory,
@@ -416,13 +477,18 @@ given1("an {string} training app", ({step}, status: string) => {
   // by channels: the package owns the batching and the order.
   step("the app describes its backend by outcomes", () => {
     cards.contents.dispose()
-    let (next, nextStore) = makeOutcomes(~dexme, ~merge, papabase, () => now_.value, online_)
+    let (next, nextStore) = makeOutcomes(~dexme, ~disk, ~merge, papabase, () => now_.value, online_)
     cards := next
     store := nextStore
   })
 
   // Read at the next restart: a keyspace whose author also wrote `lookup`.
   step("the local store has an index", () => indexed := true)
+
+  step("the local store has an index that certifies nothing", () => {
+    indexed := true
+    certain := false
+  })
 
   step("onError should have received {string} for {string}", (message: string, deck: string) => {
     let expected = query(deck)
@@ -433,6 +499,109 @@ given1("an {string} training app", ({step}, status: string) => {
 
   step("I upsert", (table: array<array<string>>) =>
     toRecords(table)->Array.forEach(card => store.contents.upsert(card))
+  )
+
+  let upsertAll = table =>
+    toRecords(table)->Array.forEach(card => store.contents.upsert(card))
+
+  step("I upsert in one transaction", (table: array<array<string>>) =>
+    store.contents.transaction(() => upsertAll(table))
+  )
+
+  step("I upsert in a transaction in a transaction", (table: array<array<string>>) =>
+    store.contents.transaction(() =>
+      toRecords(table)->Array.forEach(
+        card => store.contents.transaction(() => store.contents.upsert(card)),
+      )
+    )
+  )
+
+  step("I remove {string} and upsert in one transaction", (
+    id: string,
+    table: array<array<string>>,
+  ) =>
+    store.contents.transaction(() => {
+      store.contents.remove(id)
+      upsertAll(table)
+    })
+  )
+
+  // What the app reads in the transaction, after its writes.
+  let inside = ref([])
+  step("I read the {string} deck in a transaction after I upsert", (
+    deck: string,
+    table: array<array<string>>,
+  ) =>
+    store.contents.transaction(() => {
+      upsertAll(table)
+      switch cards.contents.array(query(deck)) {
+      | Loaded({data}) => inside := data->Array.map(card => card.id)
+      | _ => ()
+      }
+    })
+  )
+  step("that read should have {string}", (id: string) => expect(inside.contents).toContain(id))
+
+  let failing = act => expect(throwsItsOwn(store.contents.transaction, act)).toBe(true)
+  step("a transaction throws after I upsert", (table: array<array<string>>) =>
+    failing(() => upsertAll(table))
+  )
+  step("a transaction throws after I remove {string}", (id: string) =>
+    failing(() => store.contents.remove(id))
+  )
+
+  // A view of the app that throws when its deck changes.
+  let throwing = async (deck, act) => {
+    let runs = ref(0)
+    let close = Tilia.observe(() => {
+      switch cards.contents.array(query(deck)) {
+      | Loaded({data}) =>
+        data->Array.forEach(card => expect(card.seen ++ card.english).toContain(card.english))
+      | _ => ()
+      }
+      runs := runs.contents + 1
+      if runs.contents > 1 {
+        throw(Invalid_argument("the view throws"))
+      }
+    })
+    await survive(act)
+    expect(runs.contents).toBe(2)
+    close()
+  }
+
+  step("a view of the {string} deck throws when I upsert", (
+    deck: string,
+    table: array<array<string>>,
+  ) => throwing(deck, () => toRecords(table)->Array.forEach(card => store.contents.upsert(card))))
+
+  step("a view of the {string} deck throws when I remove {string}", (deck: string, id: string) =>
+    throwing(deck, () => store.contents.remove(id))
+  )
+
+  step("a view of the {string} deck throws when the subscription changes", (
+    deck: string,
+    table: array<array<string>>,
+  ) => throwing(deck, () => store.contents.receive.changed(toRecords(table))))
+
+  step("a view of the {string} deck throws when the remote answers", (deck: string) =>
+    throwing(deck, network.flush)
+  )
+
+  let runs = ref(0)
+  step("I count the runs of a view of the {string} deck", (deck: string) =>
+    Tilia.observe(
+      () => {
+        switch cards.contents.array(query(deck)) {
+        | Loaded({data}) => data->Array.forEach(card => expect(card.seen).toBe(card.seen))
+        | _ => ()
+        }
+        runs := runs.contents + 1
+      },
+    )->ignore
+  )
+
+  step("the view should have run {number} time(s)", (count: float) =>
+    expect(runs.contents->Int.toFloat).toBe(count)
   )
 
   // The row the list hands out, edited in place and then written.
@@ -541,10 +710,11 @@ given1("an {string} training app", ({step}, status: string) => {
 
   step("the conflict for {string} should hold", (id: string, table: array<array<string>>) => {
     let actual: array<conflictSide> =
-      sides(id)->Array.filterMap(((side, card)) =>
-        card->Option.map(
-          ({english, translation, seen}): conflictSide => {side, english, translation, seen},
-        )
+      sides(id)->Array.filterMap(
+        ((side, card)) =>
+          card->Option.map(
+            ({english, translation, seen}): conflictSide => {side, english, translation, seen},
+          ),
       )
     let expected: array<conflictSide> = toRecords(table)
     expect(actual).toEqual(expected)
@@ -558,6 +728,10 @@ given1("an {string} training app", ({step}, status: string) => {
     retried := Some(rejection)
     store.contents.retry(rejection)
   })
+
+  step("a transaction throws after I retry the rejection for {string}", (id: string) =>
+    failing(() => store.contents.retry(findRejection(id)))
+  )
 
   step("the retried rejection should still show english {string}", (english: string) => {
     let rejection = retried.contents->Option.getOrThrow(~message="no rejection was retried")
@@ -583,25 +757,28 @@ given1("an {string} training app", ({step}, status: string) => {
     expect(kind).toBe(expected)
   })
 
-    step("I discard the rejection for {string}", (id: string) =>
+  step("I discard the rejection for {string}", (id: string) =>
     store.contents.discard(findRejection(id))
   )
 
   let holes = ref(0)
   let redraws = ref(0)
   step("I watch the rejections", () =>
-    Tilia.observe(() => {
-      let list = store.contents.status.rejected
-      redraws := redraws.contents + 1
-      let ids = Set.make()
-      for i in 0 to list->Array.length - 1 {
-        list->Array.get(i)->Option.forEach(rejection => ids->Set.add(rejectionId(rejection)))
-      }
-      // A row missing, or the same one twice.
-      if ids->Set.size !== list->Array.length {
-        holes := holes.contents + 1
-      }
-    })->ignore
+    Tilia.observe(
+      () => {
+        let list = store.contents.status.rejected
+        redraws := redraws.contents + 1
+        let ids = Set.make()
+        for i in 0 to list->Array.length - 1 {
+          list->Array.get(i)->Option.forEach(rejection => ids->Set.add(rejectionId(rejection)))
+        }
+
+        // A row missing, or the same one twice.
+        if ids->Set.size !== list->Array.length {
+          holes := holes.contents + 1
+        }
+      },
+    )->ignore
   )
   step("every list of rejections seen should be whole", () => {
     expect(redraws.contents).toBeGreaterThan(1.0)
@@ -753,4 +930,62 @@ given1("an {string} training app", ({step}, status: string) => {
   )
 
   step("I dispose the app", () => cards.contents.dispose())
+
+  // ================ Clear
+
+  step("every transaction aborts", () => disk.aborted = true)
+  step("transactions succeed again", () => disk.aborted = false)
+
+  step("the reads of local storage are held", () => disk.held = Some([]))
+
+  let answer = async (count, disk: Disk.t) => {
+    let held = disk.held->Option.getOrThrow(~message="no read is held")
+    for _ in 1 to count {
+      (held->Array.shift->Option.getOrThrow(~message="no read is held"))()
+      await settled()
+    }
+  }
+  step("the next {number} reads of local storage answer", (count: float) =>
+    answer(count->Float.toInt, disk)
+  )
+  let release = async (disk: Disk.t) => {
+    while disk.held->Option.mapOr(0, Array.length) > 0 {
+      await answer(1, disk)
+    }
+    disk.held = None
+  }
+  step("the reads of local storage answer", () => release(disk))
+
+  step("the answers of the index are held", () => index.held = Some([]))
+  step("the index answers", () => release(index))
+
+  let cleared = ref("not asked")
+  step("I clear the store", () => {
+    cleared := "running"
+    store.contents.clear()
+    ->Promise.thenResolve(() => cleared := "over")
+    ->Promise.catch(async _ => cleared := "failed")
+    ->ignore
+    settled()
+  })
+  step("a view of the {string} deck throws when I clear the store", (deck: string) =>
+    throwing(deck, () =>
+      store.contents.clear()
+      ->Promise.thenResolve(() => cleared := "over")
+      ->Promise.catch(async _ => cleared := "failed")
+      ->ignore
+    )
+  )
+  step("the clear should not be over", () => expect(cleared.contents).toBe("running"))
+  step("the clear should be over", () => expect(cleared.contents).toBe("over"))
+  step("the clear should have failed", () => expect(cleared.contents).toBe("failed"))
+
+  // The era stays: it is how the store knows that its deletes are kept.
+  step("local storage should be empty", () =>
+    expect(
+      dexme.entries._select(
+        entry => !(entry.key->String.startsWith(DexmeKv.prefix("era"))),
+      )->Array.map(entry => entry.key),
+    ).toEqual([])
+  )
 })

@@ -53,6 +53,7 @@ type request<'a>
 @send external createObjectStore: (database, string, storeOptions) => unit = "createObjectStore"
 @send external transaction: (database, string, string) => tx = "transaction"
 
+@send external abort: tx => unit = "abort"
 @send external objectStore: (tx, string) => store = "objectStore"
 @get external txError: tx => JsError.t = "error"
 @set external onabort: (tx, unit => unit) => unit = "onabort"
@@ -65,6 +66,8 @@ type request<'a>
 @send external deleteEntry: (store, array<string>) => unit = "delete"
 
 @scope("IDBKeyRange") @val external bound: (array<JSON.t>, array<JSON.t>) => range = "bound"
+
+external asError: JsExn.t => JsError.t = "%identity"
 
 @val external queueMicrotask: (unit => unit) => unit = "queueMicrotask"
 
@@ -79,6 +82,9 @@ function indexedDb() {
 // string, so `[tag, []]` closes the range whatever the keys are.
 let tagRange = tag => bound([JSON.String(tag)], [JSON.String(tag), JSON.Array([])])
 
+/** The entry with the number of the keyspace that owns the storage. */
+let ownerTag = "owner"
+
 // === The keyspace
 
 /** A queued write. `value` absent is a delete. */
@@ -92,9 +98,10 @@ type config = {
   /** Database version. Default: 1. */
   version?: float,
   /**
-   * A database that will not open, a transaction that aborts. Reads still
-   * answer — with nothing — and writes are dropped, because persistence is
-   * command-only and the store has no way to care. This is how you find out.
+   * A database that will not open or that the browser closed, a transaction
+   * that aborts. Reads still answer — with nothing — and writes are dropped,
+   * because persistence is command-only and the store has no way to care. This
+   * is how you find out.
    */
   onError?: JsError.t => unit,
 }
@@ -124,22 +131,53 @@ let make = ({name, ?store, ?version, ?onError}: config): TiliaQueryStore.Kv.t =>
 
   let pending = ref(Dict.make())
   let scheduled = ref(false)
+  // The number that this keyspace wrote in storage to own it, and who to tell
+  // when another one wrote its own.
+  let owner = ref(None)
+
+  // The browser can close the database at any time, for example when the person
+  // deletes the data of the site. Each later request for a transaction throws.
+  let begin = (database, mode) =>
+    try Some(database->transaction(storeName, mode)) catch {
+    | JsExn(error) =>
+      report(error->asError)
+      None
+    }
 
   // Everything the store asked for since the last flush, one per entry.
   let flush = database => {
     let writes = pending.contents->Dict.values
     if writes->Array.length > 0 {
       pending := Dict.make()
-      let tx = database->transaction(storeName, "readwrite")
-      let table = tx->objectStore(storeName)
-      writes->Array.forEach(write =>
-        switch write.wvalue {
-        | Value(value) => table->put({tag: write.wtag, key: write.wkey, value})
-        | Null | Undefined => table->deleteEntry([write.wtag, write.wkey])
-        }
-      )
-      tx->ontxerror(() => report(tx->txError))
-      tx->onabort(() => report(tx->txError))
+      database
+      ->begin("readwrite")
+      ->Option.forEach(tx => {
+        let table = tx->objectStore(storeName)
+        // Read in the transaction that writes: no other one comes between.
+        owner.contents->Option.forEach(((number, lost)) => {
+          let request = table->getEntry([ownerTag, ownerTag])
+          request->onsuccess(() =>
+            switch request->result {
+            | Value({value}) if value !== number =>
+              tx->ontxerror(() => ())
+              tx->onabort(() => ())
+              tx->abort
+              lost()
+            | _ => ()
+            }
+          )
+        })
+        // Not after that answer: the browser can stop the worker before it comes, and
+        // keeps only what was asked for.
+        writes->Array.forEach(write =>
+          switch write.wvalue {
+          | Value(value) => table->put({tag: write.wtag, key: write.wkey, value})
+          | Null | Undefined => table->deleteEntry([write.wtag, write.wkey])
+          }
+        )
+        tx->ontxerror(() => report(tx->txError))
+        tx->onabort(() => report(tx->txError))
+      })
     }
   }
 
@@ -193,7 +231,10 @@ let make = ({name, ?store, ?version, ?onError}: config): TiliaQueryStore.Kv.t =>
       switch database {
       | Value(database) =>
         flush(database)
-        job(database->transaction(storeName, "readonly")->objectStore(storeName))
+        switch database->begin("readonly") {
+        | Some(tx) => job(tx->objectStore(storeName))
+        | None => answer([])
+        }
       | Null | Undefined => answer([])
       }
     )
@@ -270,6 +311,22 @@ let make = ({name, ?store, ?version, ?onError}: config): TiliaQueryStore.Kv.t =>
           set([])
         })
       }, set),
+    own: lost => {
+      let number = `${Date.now()->Float.toString} ${Math.random()->Float.toString}`
+      withDatabase(database =>
+        switch database {
+        | Value(database) =>
+          flush(database)
+          database
+          ->begin("readwrite")
+          ->Option.forEach(tx =>
+            tx->objectStore(storeName)->put({tag: ownerTag, key: ownerTag, value: number})
+          )
+          owner := Some((number, lost))
+        | Null | Undefined => ()
+        }
+      )
+    },
     set: (~tag, ~key, value) => {
       // A tag never contains a NUL, so this cannot collide with another.
       pending.contents->Dict.set(

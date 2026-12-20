@@ -22,7 +22,7 @@ label: Claim
 - `local` / `Local` is a complete result according to local storage, but is not authoritative now.
 - `fresh` / `Fresh` is complete and authoritative now. It may come from a synchronized local store; it does not mean “from the network.”
 
-Remote answers raise a claim to `fresh`. Only [tick](api.html#tick) lowers a claim as data ages.
+Remote answers raise a claim to `fresh`. Only [tick](api.html#tick) lowers a claim as data ages, and [clear](api.html#clear) takes every answer back.
 
 ```typescript
 // A badge under the deck: nothing for fresh, a word for what local storage

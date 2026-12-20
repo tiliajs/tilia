@@ -19,9 +19,10 @@ type config = {
   /** Database version. Default: 1. */
   version?: float,
   /**
-   * A database that will not open, a transaction that aborts. Reads still
-   * answer — with nothing — and writes are dropped, because persistence is
-   * command-only and the store has no way to care. This is how you find out.
+   * A database that will not open or that the browser closed, a transaction
+   * that aborts. Reads still answer — with nothing — and writes are dropped,
+   * because persistence is command-only and the store has no way to care. This
+   * is how you find out.
    */
   onError?: JsError.t => unit,
 }

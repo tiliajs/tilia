@@ -5,7 +5,7 @@
  * network": a synchronized local store is entitled to say it.
  *
  * A query climbs `Partial -> Fresh -> Local -> Fresh`. Only `tick` lowers a
- * claim, as data ages.
+ * claim, as data ages. `clear` takes every answer back.
  */
 type claim = TiliaQuerySchema.claim =
   | @as("partial") Partial
@@ -53,12 +53,17 @@ type kind = TiliaQuerySchema.kind =
 
 /**
  * An outbox operation: a local change not yet confirmed by the remote.
- * Removes carry only the id — a remove never requires a full value.
+ *
+ * `base` is the row that the write started from: the one the person changed or
+ * removed, or a newer one that the remote said since. A remote reads in it the
+ * revision that the person edited, and finds the members that changed or were
+ * cleared. It is absent when the store knew no such row, so for a new one. A row
+ * edited in place is its own base. `push` gets copies.
  */
 @tag("op")
 type op<'a> = TiliaQueryStore.op<'a> =
-  | @as("upsert") Upsert({value: 'a})
-  | @as("remove") Remove({id: string})
+  | @as("upsert") Upsert({value: 'a, base?: 'a})
+  | @as("remove") Remove({id: string, base?: 'a})
 
 /**
  * Context for an optimistic operation that was reverted.
@@ -133,13 +138,20 @@ type schema<'query, 'a> = TiliaQuerySchema.schema<'query, 'a> = {
  *
  * `place` is an optimistic write and keeps its row whether or not a query
  * lists it. `changed` is remote truth and keeps a row only while some query
- * in memory matches it.
+ * in memory matches it. `clear` forgets every query and every row: a view that
+ * still reads a query asks it again. `remember` keeps the lists as they are, and
+ * answers with what puts them back, with the rows given as they were: none for a
+ * row that is new. `alone` says that the store is alone with its
+ * storage, as in the worker of an app.
  */
 type binding<'a> = TiliaQueryEngine.binding<'a> = {
   item: string => option<'a>,
   changed: array<'a> => unit,
   removed: array<string> => unit,
   place: 'a => unit,
+  clear: unit => unit,
+  remember: unit => Map.t<string, option<'a>> => unit,
+  alone?: bool,
 }
 
 /**
@@ -202,7 +214,8 @@ type remote<'query, 'a> = TiliaQueryStore.remote<'query, 'a> = {
   fetch: ('query, Channel.read<'a>) => unit,
   /**
    * Push an ordered batch of pending ops. Confirm each op through the
-   * channel, or report a transient or definitive failure.
+   * channel, or report a transient or definitive failure. An op that gets no
+   * answer holds the later writes of its row.
    */
   push: (array<op<'a>>, Channel.write<'a>) => unit,
 }
@@ -252,6 +265,28 @@ type receive<'a> = TiliaQueryStore.receive<'a> = {
   removed: array<string> => unit,
 }
 
+/**
+ * The scopes that this device keeps whole. See `Store.scopeConfig`.
+ */
+type scopes = TiliaQueryStore.scopes = {
+  /**
+   * Each kept scope and what its queries may claim: `Partial` while it
+   * downloads, `Local` when it is complete, `Fresh` while it is followed.
+   * Reactive, and kept through a restart. Read it in an observer: it is
+   * replaced at each change.
+   */
+  kept: dict<claim>,
+  /** Keep this scope whole on this device. */
+  keep: string => unit,
+  /** Stop. Its rows stay until the next purge. */
+  release: string => unit,
+  /**
+   * Stop, and delete its rows and the answers in it now, also when it was never
+   * kept. A row of another kept scope stays.
+   */
+  drop: string => unit,
+}
+
 /** Debug view: which query keys are observed (live) vs cached (idle). */
 type canopy = TiliaQueryEngine.canopy = {
   live: array<string>,
@@ -292,8 +327,9 @@ module Store: {
   /** Timing this store owns, in milliseconds. */
   type expiry = TiliaQueryStore.expiry = {
     /** How long an unheld query record remains in local storage after that
-     query was last seen. Rows no surviving record or pending operation
-     references are removed by the next purge. Default: 30 days. */
+     query was last seen. Rows no surviving record, pending operation,
+     rejection or kept scope references are removed by the next purge.
+     Default: 30 days. */
     local: float,
   }
 
@@ -307,6 +343,16 @@ module Store: {
     upsert: 'a => unit,
     /** Optimistically remove a value by id and queue the op for remote push. */
     remove: string => unit,
+    /**
+     * Make the writes of `fn` go together: the views hear them once, and the remote
+     * gets them in one push. A read in `fn` sees the writes before it. If `fn`
+     * throws, nothing is written and the caller gets the exception. `fn` does not
+     * wait: await what it needs before. A transaction in a transaction is a part of
+     * it. The remote answers each write alone, and a write that it refuses does not
+     * take the others back. When the remote has not answered an older write of one
+     * of the rows, the transaction and what comes after it wait for that answer.
+     */
+    transaction: (unit => unit) => unit,
     /** Inbound push from server subscriptions. */
     receive: receive<'a>,
     /** Reactive sync state (tilia object). */
@@ -324,13 +370,43 @@ module Store: {
     retry: rejection<'a> => unit,
     /** Drop a rejection without retrying it. Same exact-record rule as `retry`. */
     discard: rejection<'a> => unit,
+    /**
+     * Absent when the store runs in the page: only a store that is alone with
+     * its storage can keep a scope.
+     */
+    scopes?: scopes,
+    /**
+     * Delete everything: rows, records, kept scopes, rejections, and the writes
+     * that wait.
+     * Resolves when storage is empty, rejects when it can still hold something.
+     * Warn the person on `status.pending` first.
+     */
+    clear: unit => promise<unit>,
+    /**
+     * For library authors. Say that this store is alone with its storage. It
+     * reads the kept scopes, then calls back with the era of the storage, and
+     * again after each `clear`. Ask nothing of the store before the first call.
+     * `stop` ends what runs, and then writes nothing more: another worker takes the
+     * storage. `settled` resolves when every choice made before is stored. `late` is for
+     * writes to rows that are not in memory: `write` gets the stored rows, and a row
+     * that left the device does not come back. `safe` resolves when all that was
+     * written before is stored, with `false` if another worker took the storage
+     * since. `lost` is called when the store finds that out.
+     * `scopes` is absent when the configuration has none. A store that has no storage
+     * of its own, as in a page of a worker, answers with nothing.
+     */
+    _alone: (string => unit, ~lost: unit => unit=?) => option<TiliaQueryStore.alone<'a>>,
   }
 
   /**
    * A string keyspace, and the whole of what this store asks of
-   * persistence. Rows, query records, the outbox and rejections are entries
-   * under a tag; what they mean is the store's business. Defined, and
-   * documented, in `TiliaQueryStore`.
+   * persistence. Rows, query records, the outbox, rejections and kept scopes
+   * are entries under a tag; what they mean is the store's business. Each kept
+   * scope has a tag of its own, so the tags are not a fixed list.
+   *
+   * All `set` made in one run of code, with no `get` and no `keys` between
+   * them, are kept whole or not at all. A read answers what was written before
+   * it. Defined, and documented, in `TiliaQueryStore`.
    */
   module Kv = TiliaQueryStore.Kv
 
@@ -404,6 +480,25 @@ module Store: {
    */
   let byMember: byMember => (~change: change<'a>, ~remote: 'a) => bool
 
+  /**
+   * The parts of the data that a device can keep whole.
+   */
+  type scopeConfig<'query, 'a> = TiliaQueryStore.scopeConfig<'query, 'a> = {
+    /**
+     * The scope this query asks in, if it asks in one. In a kept scope, its
+     * answer is the rows of that scope that match, so each row that matches
+     * must be in the scope it names.
+     */
+    scope: 'query => option<string>,
+    /**
+     * Send what changed in the scope since `stamp`, then each new change, also
+     * those this device made. No stamp: the device has nothing, send `whole`.
+     * Give all follows one connection: a row that moves between two scopes can
+     * stay old over separate ones.
+     */
+    follow: (string, ~stamp: option<string>, Channel.follow<'a>) => unit,
+  }
+
   /** Configuration for `make`: a backend described by what it does when
    asked. */
   type config<'query, 'a> = {
@@ -419,6 +514,8 @@ module Store: {
     lookup?: ('query, Channel.local<'a>) => unit,
     merge?: (~change: change<'a>, ~remote: 'a) => bool,
     expiry?: expiry,
+    /** What a person can keep whole on a device. */
+    scopes?: scopeConfig<'query, 'a>,
   }
 
   /**
@@ -452,6 +549,8 @@ module Store: {
      */
     merge?: (~change: change<'a>, ~remote: 'a) => bool,
     expiry?: expiry,
+    /** What a person can keep whole on a device. */
+    scopes?: scopeConfig<'query, 'a>,
   }
 
   /**

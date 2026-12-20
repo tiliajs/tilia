@@ -63,8 +63,9 @@ type query = {
 
 let id = card => card.id
 let clone = card => {...card, id: card.id}
+// A query with no deck asks in all of them.
 let matches = (query: query, card: card) =>
-  card.deck === query.deck && query.seen->Option.mapOr(true, seen => card.seen === seen)
+  (query.deck === "" || card.deck === query.deck) && query.seen->Option.mapOr(true, seen => card.seen === seen)
 
 // Simulate the api of a remote like Supabase, with version based rejection
 // (incoming version must be 0 or match the actual version of the record;
@@ -82,12 +83,19 @@ module Papabase = {
     _failing: option<string> => unit,
     /** Test-only: the queue controlled replies share with the real ones. */
     _network: Network.t,
+    /** Test-only: each change, as the card and a deck it concerns. */
+    _log: array<(string, string)>,
+    /** Test-only: runs after each change. */
+    _wrote: ref<unit => unit>,
   }
 
   // The server processes a request the moment it is made; only the response
   // travels slowly, delivered by the next network flush.
   let make = (network: Network.t): t => {
     let data: dict<card> = Dict.make()
+    let _log = []
+    let _wrote = ref(() => ())
+    let log = id => data->Dict.get(id)->Option.forEach(({deck}) => _log->Array.push((id, deck)))
     let respond = value => Promise.make((resolve, _) => network.respond(() => resolve(value)))
     let upsert = card => {
       let actual = data->Dict.get(card.id)->Option.flatMap(c => c.version)->Option.getOr(0.0)
@@ -98,13 +106,18 @@ module Papabase = {
         respond(Error(`version conflict on "${card.id}"`))
       } else {
         let stored = {...card, version: actual +. 1.0}
+        log(card.id)
         data->Dict.set(card.id, stored)
+        log(card.id)
+        _wrote.contents()
         respond(Ok(stored))
       }
     }
     let _put = card => data->Dict.set(card.id, card)
     let remove = id => {
+      log(id)
       data->Dict.delete(id)
+      _wrote.contents()
       respond(Ok())
     }
     let failing = ref(None)
@@ -122,6 +135,8 @@ module Papabase = {
       _put,
       _failing: message => failing := message,
       _network: network,
+      _log,
+      _wrote,
     }
   }
 }
@@ -257,6 +272,53 @@ module DexmeKv = {
 }
 
 /**
+ * Test control over local storage. While `aborted`, no write lands. With
+ * `once`, only the writes before the next read are lost: they are one
+ * transaction. While `held`, no read answers: then each answers in its own
+ * turn, as IndexedDB does.
+ */
+module Disk = {
+  type t = {
+    mutable aborted: bool,
+    mutable once: bool,
+    mutable held: option<array<unit => unit>>,
+    /** The browser closed the database: a read has no value, a write is lost. */
+    mutable closed: bool,
+  }
+
+  let make = (): t => {aborted: false, once: false, held: None, closed: false}
+
+  let commit = (disk: t) =>
+    if disk.once {
+      disk.once = false
+      disk.aborted = false
+    }
+
+  let reply = (disk: t, set) => value =>
+    switch disk.held {
+    | Some(held) => held->Array.push(() => set(value))
+    | None => set(value)
+    }
+  let read = (disk: t, set) => value => reply(disk, set)(disk.closed ? [] : value)
+
+  let wrap = (disk: t, kv: TiliaQuery.Store.Kv.t): TiliaQuery.Store.Kv.t => {
+    get: (~tag, ~keys=?, ~set) => {
+      commit(disk)
+      kv.get(~tag, ~keys?, ~set=read(disk, set))
+    },
+    keys: (~tag, ~set) => {
+      commit(disk)
+      kv.keys(~tag, ~set=read(disk, set))
+    },
+    set: (~tag, ~key, value) =>
+      if !disk.aborted && !disk.closed {
+        kv.set(~tag, ~key, value)
+      },
+    own: ?kv.own,
+  }
+}
+
+/**
  * Per-operation server outcomes, so a scenario can say what happens to one
  * write without saying it about the whole push. Controlled replies go through
  * the network like the real ones, so they land in queue order — a `fail` after
@@ -268,6 +330,8 @@ module Rules = {
     conflicts: dict<card>,
     mutable transientFrom: option<string>,
     mutable failAfter: option<(string, string)>,
+    /** The row the server holds, when it checks the version a write started from. */
+    mutable held: option<string => option<card>>,
     /**
      * Test control. While set, the controlled replies of a push are held and
      * answered backwards: the last operation is answered first. Nothing else
@@ -281,8 +345,14 @@ module Rules = {
     conflicts: Dict.make(),
     transientFrom: None,
     failAfter: None,
+    held: None,
     reversed: false,
   }
+
+  let opBase = (op: TiliaQuery.op<card>) =>
+    switch op {
+    | TiliaQuery.Upsert({?base}) | TiliaQuery.Remove({?base}) => base
+    }
 
   let opId = (op: TiliaQuery.op<card>) =>
     switch op {
@@ -331,7 +401,12 @@ module Rules = {
                   // A standing conflict would spin the outbox forever.
                   rules.conflicts->Dict.delete(oid)
                   later(() => channel.conflict(row))
-                | None => remote.push([op], channel)
+                | None =>
+                  switch rules.held->Option.flatMap(held => held(oid)) {
+                  | Some(row) if row.version !== opBase(op)->Option.flatMap(base => base.version) =>
+                    later(() => channel.conflict(row))
+                  | _ => remote.push([op], channel)
+                  }
                 }
               }
             }
@@ -347,6 +422,114 @@ module Rules = {
       },
     }
   }
+}
+
+// ================ Kept decks
+
+/**
+ * The server side of a kept deck. It has the list of its changes, so a stamp is
+ * a position in it. A follow asks the changes since its stamp, or the whole deck
+ * with none. The answer travels like a fetch, and says last that the follow is
+ * live. Each later change is sent in the same way.
+ */
+module Decks = {
+  type feed = {
+    deck: string,
+    channel: TiliaQuery.Channel.follow<card>,
+    mutable sent: option<int>,
+    mutable running: bool,
+  }
+
+  type t = {
+    papabase: Papabase.t,
+    /** Each follow that opened, with the stamp it got. */
+    opened: array<(string, option<string>)>,
+    feeds: array<feed>,
+    /** The decks whose follow closed, one entry each time. */
+    closed: array<string>,
+    /** A card that a deck has beside its own cards, as "deck/id". */
+    guests: Set.t<string>,
+    /** A card that the deck no longer shows to this person, as "deck/id". */
+    gone: Set.t<string>,
+    /** Test control: the follow of these decks says nothing. */
+    held: Set.t<string>,
+    /** Test control: the follow of these decks does not say that it is live. */
+    quiet: Set.t<string>,
+    /** The decks this person may not read. */
+    lost: Set.t<string>,
+  }
+
+  let send = ({papabase, guests, gone, held, lost}: t, {deck, channel} as feed) =>
+    if lost->Set.has(deck) {
+      channel.lost()
+    } else if !(held->Set.has(deck)) {
+      let now = papabase._log->Array.length
+      let rows = papabase._select(card => {
+        let place = `${deck}/${card.id}`
+        (card.deck === deck || guests->Set.has(place)) && !(gone->Set.has(place))
+      })
+      switch feed.sent {
+      | None => channel.whole(rows, ~stamp=now->Int.toString)
+      | Some(sent) if sent === now => ()
+      | Some(sent) =>
+        let touched =
+          papabase._log
+          ->Array.slice(~start=sent, ~end=now)
+          ->Array.filterMap(((id, at)) => at === deck ? Some(id) : None)
+        let removed = touched->Array.filter(id => !(rows->Array.some(card => card.id === id)))
+        channel.changes(
+          rows->Array.filter(card => touched->Array.includes(card.id)),
+          ~removed=Set.fromArray(removed)->Set.toArray,
+          ~stamp=now->Int.toString,
+        )
+      }
+      feed.sent = Some(now)
+    }
+
+  let make = (papabase: Papabase.t): t => {
+    let decks = {
+      papabase,
+      opened: [],
+      feeds: [],
+      closed: [],
+      guests: Set.make(),
+      gone: Set.make(),
+      held: Set.make(),
+      quiet: Set.make(),
+      lost: Set.make(),
+    }
+    papabase._wrote := (
+        () =>
+          decks.feeds->Array.forEach(feed =>
+            papabase._network.respond(() =>
+              if feed.running {
+                send(decks, feed)
+              }
+            )
+          )
+      )
+    decks
+  }
+
+  let follow = (decks: t) =>
+    (deck, ~stamp, channel: TiliaQuery.Channel.follow<card>) => {
+      let sent = stamp->Option.flatMap(stamp => Int.fromString(stamp))
+      let feed = {deck, channel, sent, running: true}
+      decks.opened->Array.push((deck, stamp))
+      decks.feeds->Array.push(feed)
+      channel.finally(() => {
+        feed.running = false
+        decks.closed->Array.push(deck)
+      })
+      decks.papabase._network.respond(() =>
+        if feed.running {
+          send(decks, feed)
+          if !(decks.quiet->Set.has(deck)) {
+            channel.live()
+          }
+        }
+      )
+    }
 }
 
 // ================ Live test controls
@@ -486,14 +669,33 @@ module Push = {
   type t = {
     mutable unavailable: bool,
     mutable attempts: int,
+    /** The last operation sent for each id. */
+    sent: dict<TiliaQuery.op<card>>,
+    /** Write into the base of each operation, as a careless remote could. */
+    mutable careless: bool,
+    /** The ids of each push, in order. */
+    batches: array<string>,
   }
 
-  let make = (): t => {unavailable: false, attempts: 0}
+  let make = (): t => {
+    unavailable: false,
+    attempts: 0,
+    sent: Dict.make(),
+    careless: false,
+    batches: [],
+  }
 
   let wrap = (push: t, remote: TiliaQuery.remote<query, card>): TiliaQuery.remote<query, card> => {
     ...remote,
     push: (ops, channel) => {
       push.attempts = push.attempts + 1
+      push.batches->Array.push(ops->Array.map(Rules.opId)->Array.join(", "))
+      ops->Array.forEach(op => {
+        push.sent->Dict.set(Rules.opId(op), op)
+        if push.careless {
+          Rules.opBase(op)->Option.forEach(base => base.english = "changed by the remote")
+        }
+      })
       if push.unavailable {
         channel.retry()
       } else {
@@ -605,10 +807,10 @@ module DexmeIndex = {
 
   let prefix = DexmeKv.prefix(TiliaQuery.Store.rowTag)
 
-  let make = (dexme: Dexme.t, query, channel: TiliaQuery.Channel.local<card>) =>
+  let make = (dexme: Dexme.t, index, ~certain, query, channel: TiliaQuery.Channel.local<card>) =>
     dexme.entries.filter(entry => entry.key->String.startsWith(prefix))
     ->Promise.thenResolve(found =>
-      channel.local(
+      Disk.reply(index, certain ? channel.local : channel.partial)(
         found
         ->Array.map(entry => parseCard(entry.value))
         ->Array.filter(card => matches(query, card)),
@@ -620,6 +822,7 @@ module DexmeIndex = {
 // The same app over a store described by outcomes rather than channels.
 let makeOutcomes = (
   ~dexme: Dexme.t,
+  ~disk: Disk.t=Disk.make(),
   ~merge: Merge.t=Merge.make(),
   papabase: Papabase.t,
   now,
@@ -630,8 +833,11 @@ let makeOutcomes = (
     matches,
     sort: _query => array => array->Array.toSorted(sortBySeen),
     now,
-    store: PapabaseStore.make(papabase, online_, DexmeKv.make(dexme), (~change, ~remote) =>
-      Merge.run(merge, ~change, ~remote)
+    store: PapabaseStore.make(
+      papabase,
+      online_,
+      Disk.wrap(disk, DexmeKv.make(dexme)),
+      (~change, ~remote) => Merge.run(merge, ~change, ~remote),
     ),
   })
 
@@ -640,7 +846,10 @@ let makeOutcomes = (
 // 30 days): scenarios advance the clock with real durations.
 let make = (
   ~dexme: option<Dexme.t>=?,
+  ~disk: Disk.t=Disk.make(),
   ~indexed: bool=false,
+  ~index: Disk.t=Disk.make(),
+  ~certain: bool=true,
   ~live: option<Live.t>=?,
   ~push: option<Push.t>=?,
   ~rules: option<Rules.t>=?,
@@ -670,9 +879,9 @@ let make = (
   | Default => None
   | Ignoring(ignore) => Some(TiliaQuery.Store.byMember({ignore: ignore}))
   }
-  let persist = dexme->Option.map(DexmeKv.make)
+  let persist = dexme->Option.map(dexme => Disk.wrap(disk, DexmeKv.make(dexme)))
   let lookup = switch (indexed, dexme) {
-  | (true, Some(dexme)) => Some((query, channel) => DexmeIndex.make(dexme, query, channel))
+  | (true, Some(dexme)) => Some((query, channel) => DexmeIndex.make(dexme, index, ~certain, query, channel))
   | _ => None
   }
   TiliaQuery.make({
@@ -684,3 +893,11 @@ let make = (
     store: TiliaQuery.Store.custom({remote, ?persist, ?lookup, ?merge}),
   })
 }
+
+// What a JavaScript app gets: its own error, not a copy.
+let throwsItsOwn: ((unit => unit) => unit, unit => unit) => bool = %raw(`
+function throwsItsOwn(transaction, act) {
+  const error = new Error("the transaction fails");
+  try { transaction(() => { act(); throw error; }); } catch (caught) { return caught === error; }
+  return false;
+}`)

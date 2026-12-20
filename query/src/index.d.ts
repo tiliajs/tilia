@@ -8,7 +8,7 @@ import type { Signal } from "tilia";
  * synchronized store is entitled to say it.
  *
  * A query climbs `partial -> fresh -> local -> fresh`. Only `tick` lowers a
- * claim, as data ages.
+ * claim, as data ages. `clear` takes every answer back.
  */
 export type Claim = "partial" | "local" | "fresh";
 
@@ -42,9 +42,16 @@ export type Loadable<T> =
 
 /**
  * An outbox operation: a local change not yet confirmed by the remote.
- * Removes carry only the id — a remove never requires a full value.
+ *
+ * `base` is the row that the write started from: the one the person changed or
+ * removed, or a newer one that the remote said since. A remote reads in it the
+ * revision that the person edited, and finds the members that changed or were
+ * cleared. It is absent when the store knew no such row, so for a new one. A row
+ * edited in place is its own base. `push` gets copies.
  */
-export type Op<T> = { op: "upsert"; value: T } | { op: "remove"; id: string };
+export type Op<T> =
+  | { op: "upsert"; value: T; base?: T }
+  | { op: "remove"; id: string; base?: T };
 
 /**
  * Why the remote refused one write. `refused` is the rules saying no: the
@@ -177,13 +184,20 @@ export type Schema<T, Q> = {
  *
  * `place` is an optimistic write and keeps its row whether or not a query
  * lists it. `changed` is remote truth and keeps a row only while some query
- * in memory matches it.
+ * in memory matches it. `clear` forgets every query and every row: a view that
+ * still reads a query asks it again. `remember` keeps the lists as they are, and
+ * answers with what puts them back, with the rows given as they were: none for a
+ * row that is new. `alone` says that the store is alone with its
+ * storage, as in the worker of an app.
  */
 export type Binding<T> = {
   item: (id: string) => T | undefined;
   changed: (values: T[]) => void;
   removed: (ids: string[]) => void;
   place: (value: T) => void;
+  clear: () => void;
+  remember: () => (rows: Map<string, T | undefined>) => void;
+  alone?: boolean;
 };
 
 /**
@@ -222,18 +236,25 @@ export type Remote<T, Q> = {
   online: Signal<boolean>;
   /** Fetch a query's complete result set. */
   fetch: (query: Q, channel: ReadChannel<T>) => void;
-  /** Push an ordered batch of pending ops. */
+  /**
+   * Push an ordered batch of pending ops. Each op must get an answer, or the
+   * later writes of its row wait.
+   */
   push: (ops: Op<T>[], channel: WriteChannel<T>) => void;
 };
 
 /**
  * A string keyspace, and the whole of what the shipped store asks of
- * persistence. Rows, query records, the outbox and rejections are entries
- * under a tag; what they mean is the store's business.
+ * persistence. Rows, query records, the outbox, rejections and kept scopes are
+ * entries under a tag; what they mean is the store's business. Each kept scope
+ * has a tag of its own, so the tags are not a fixed list.
  *
  * Every reply comes back through `set` — synchronously or later. Errors
  * belong to whoever implements it: a keyspace that cannot answer answers
  * with nothing.
+ *
+ * All `set` made in one run of code, with no `get` and no `keys` between them,
+ * are kept whole or not at all. A read answers what was written before it.
  */
 export type Kv = {
   /** Read the named entries under a tag, or every entry under it when
@@ -244,13 +265,21 @@ export type Kv = {
   keys: (tag: string, set: (keys: string[]) => void) => void;
   /** Write or, with `undefined`, delete one entry. */
   set: (tag: string, key: string, value: string | undefined) => void;
+  /**
+   * Optional, for the store of a worker. Take the storage from the keyspace that
+   * had it. From then on, write only while it is still ours: the check and the
+   * writes must be one transaction. `lost` says that another keyspace took it.
+   * Without `own`, a worker that the browser froze can write when it wakes, over
+   * what the worker after it wrote.
+   */
+  own?: (lost: () => void) => void;
 };
 
 /** Timing the shipped store owns, in milliseconds. */
 export type StoreExpiry = {
   /** How long an unheld query record remains in storage after that query was
-   * last seen. Rows no surviving record or pending operation references are
-   * removed by the next purge. Default: 30 days. */
+   * last seen. Rows no surviving record, pending operation, rejection or kept
+   * scope references are removed by the next purge. Default: 30 days. */
   local: number;
 };
 
@@ -285,6 +314,68 @@ export type Removal =
   | { outcome: "rejected"; message: string; kind?: RejectionKind }
   | "transient";
 
+/** The parts of the data that a device can keep whole. */
+export type ScopeConfig<T, Q> = {
+  /**
+   * The scope this query asks in, if it asks in one. In a kept scope, its
+   * answer is the rows of that scope that match, so each row that matches must
+   * be in the scope it names.
+   */
+  scope: (query: Q) => string | undefined;
+  /**
+   * Send what changed in the scope since `stamp`, then each new change, also
+   * those this device made. No stamp: the device has nothing, send `whole`.
+   * Give all follows one connection: a row that moves between two scopes can
+   * stay old over separate ones.
+   */
+  follow: (scope: string, stamp: string | undefined, channel: FollowChannel<T>) => void;
+};
+
+/** What a follow says about its scope. Callbacks on a closed follow are
+ * ignored. */
+export type FollowChannel<T> = {
+  /** Every row of the scope, as of `stamp`. A row not listed left the scope. */
+  whole: (rows: T[], stamp: string) => void;
+  /** What changed since the stamp before. `removed`: ids that left the scope.
+   * Without a stored stamp, the first call is `whole`. */
+  changes: (rows: T[], removed: string[], stamp: string) => void;
+  /** The device has all changes up to now, and the source sends each new one.
+   * When nothing changed since the stamp, it is the only call. */
+  live: () => void;
+  /** Report a failure to the open queries of the scope. The follow stays open. */
+  fail: (message: string) => void;
+  /** The source stops. The next heartbeat online follows again. */
+  end: () => void;
+  /**
+   * This device may not read the scope, or the scope does not exist. The follow
+   * closes, and the store drops the scope. A session that ended is not a lost
+   * scope: call `end`.
+   */
+  lost: () => void;
+  /** Register the teardown, run once when the follow closes. */
+  finally: (teardown: () => void) => void;
+};
+
+/** The scopes that this device keeps whole. */
+export type Scopes = {
+  /**
+   * Each kept scope and what its queries may claim: `partial` while it
+   * downloads, `local` when it is complete, `fresh` while it is followed.
+   * Reactive, and kept through a restart. Read it in an observer: it is
+   * replaced at each change.
+   */
+  kept: { readonly [scope: string]: Claim | undefined };
+  /** Keep this scope whole on this device. */
+  keep: (scope: string) => void;
+  /** Stop. Its rows stay until the next purge. */
+  release: (scope: string) => void;
+  /**
+   * Stop, and delete its rows and the answers in it now, also when it was never
+   * kept. A row of another kept scope stays.
+   */
+  drop: (scope: string) => void;
+};
+
 /** Configuration for `Store.make`: a backend described by what it does when
  * asked. */
 export type StoreConfig<T, Q> = {
@@ -316,6 +407,8 @@ export type StoreConfig<T, Q> = {
    */
   merge?: (change: Change<T>, remote: T) => boolean;
   expiry?: StoreExpiry;
+  /** What a person can keep whole on a device. */
+  scopes?: ScopeConfig<T, Q>;
 };
 
 /** Configuration for `Store.custom`: a backend described by its channels. */
@@ -325,6 +418,8 @@ export type StoreChannels<T, Q> = {
   lookup?: (query: Q, channel: LocalChannel<T>) => void;
   merge?: (change: Change<T>, remote: T) => boolean;
   expiry?: StoreExpiry;
+  /** What a person can keep whole on a device. */
+  scopes?: ScopeConfig<T, Q>;
 };
 
 /**
@@ -367,6 +462,16 @@ export type Store<T> = {
   upsert: (value: T) => void;
   /** Optimistically remove a value by id and queue the op for remote push. */
   remove: (id: string) => void;
+  /**
+   * Make the writes of `fn` go together: the views hear them once, and the remote
+   * gets them in one push. A read in `fn` sees the writes before it. If `fn`
+   * throws, nothing is written and the caller gets the exception. `fn` does not
+   * wait: await what it needs before. A transaction in a transaction is a part of
+   * it. The remote answers each write alone, and a write that it refuses does not
+   * take the others back. When the remote has not answered an older write of one
+   * of the rows, the transaction and what comes after it wait for that answer.
+   */
+  transaction: <R>(fn: () => R extends PromiseLike<unknown> ? never : R) => void;
   /** Inbound push from server subscriptions. */
   receive: Receive<T>;
   /** Reactive sync state (tilia object). */
@@ -385,6 +490,40 @@ export type Store<T> = {
   /** Drop a rejection without retrying it. Same exact-record rule as
    * `retry`. */
   discard: (rejection: Rejection<T>) => void;
+  /**
+   * Absent when the store runs in the page: only a store that is alone with its
+   * storage can keep a scope.
+   */
+  scopes?: Scopes;
+  /**
+   * Delete everything: rows, records, kept scopes, rejections, and the writes
+   * that wait.
+   * Resolves when storage is empty, rejects when it can still hold something.
+   * Warn the person on `status.pending` first.
+   */
+  clear: () => Promise<void>;
+  /**
+   * For library authors. Say that this store is alone with its storage. It
+   * reads the kept scopes, then calls back with the era of the storage, and
+   * again after each `clear`. Ask nothing of the store before the first call.
+   * `stop` ends what runs, and then writes nothing more: another worker takes the
+   * storage. `settled` resolves when every choice made before is stored. `late` is for
+   * writes to rows that are not in memory: `write` gets the stored rows, and a row
+   * that left the device does not come back. `safe` resolves when all that was
+   * written before is stored, with `false` if another worker took the storage
+   * since. `lost` is called when the store finds that out.
+   * `scopes` is absent when the configuration has none. A store that has no storage
+   * of its own, as in a page of a worker, answers with nothing.
+   */
+  _alone: (known: (era: string) => void, lost?: () => void) =>
+    | {
+        scopes?: Scopes;
+        stop: () => Promise<void>;
+        settled: () => Promise<void>;
+        safe: () => Promise<boolean>;
+        late: (ids: string[], write: (stored: (T | undefined)[]) => void) => Promise<void>;
+      }
+    | undefined;
 };
 
 /** Debug view: which query keys are observed (live) vs cached (idle). */

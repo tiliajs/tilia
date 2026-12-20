@@ -8,6 +8,7 @@ import * as Stdlib_Dict from "@rescript/runtime/lib/es6/Stdlib_Dict.js";
 import * as Stdlib_Array from "@rescript/runtime/lib/es6/Stdlib_Array.js";
 import * as Vitest$1 from "@epure/vitest";
 import * as Stdlib_Option from "@rescript/runtime/lib/es6/Stdlib_Option.js";
+import * as Stdlib_Promise from "@rescript/runtime/lib/es6/Stdlib_Promise.js";
 import * as Primitive_object from "@rescript/runtime/lib/es6/Primitive_object.js";
 import * as Primitive_option from "@rescript/runtime/lib/es6/Primitive_option.js";
 
@@ -21,6 +22,19 @@ let stripKind = (function stripKind(value) {
   const entry = JSON.parse(value);
   delete entry.rejection.kind;
   return JSON.stringify(entry);
+});
+
+let survive = (async fn => {
+  const error = console.error;
+  const handlers = process.listeners("unhandledRejection");
+  const ignore = () => {};
+  console.error = ignore;
+  process.removeAllListeners("unhandledRejection").on("unhandledRejection", ignore);
+  try { fn() } catch {}
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  process.off("unhandledRejection", ignore);
+  handlers.forEach((handler) => process.on("unhandledRejection", handler));
+  console.error = error;
 });
 
 function numericVersion(card) {
@@ -44,6 +58,8 @@ Vitest$1.Given("an {string} training app", (param, status) => {
   let network = MakeWorld.Network.make();
   let papabase = MakeWorld.Papabase.make(network);
   let dexme = MakeWorld.Dexme.make();
+  let disk = MakeWorld.Disk.make();
+  let index = MakeWorld.Disk.make();
   let live = MakeWorld.Live.make(network);
   let push = MakeWorld.Push.make();
   let rules = MakeWorld.Rules.make();
@@ -60,10 +76,13 @@ Vitest$1.Given("an {string} training app", (param, status) => {
   let indexed = {
     contents: false
   };
+  let certain = {
+    contents: true
+  };
   let merging = {
     contents: "Recorded"
   };
-  let match$2 = MakeWorld.make(dexme, undefined, live, push, rules, merge, undefined, onError, papabase, () => now_.value, online_);
+  let match$2 = MakeWorld.make(dexme, disk, undefined, undefined, undefined, live, push, rules, merge, undefined, onError, papabase, () => now_.value, online_);
   let cards = {
     contents: match$2[0]
   };
@@ -125,7 +144,7 @@ Vitest$1.Given("an {string} training app", (param, status) => {
   });
   let restart = () => {
     cards.contents.dispose();
-    let match = MakeWorld.make(dexme, indexed.contents, live, push, rules, merge, merging.contents, onError, papabase, () => now_.value, online_);
+    let match = MakeWorld.make(dexme, disk, indexed.contents, index, certain.contents, live, push, rules, merge, merging.contents, onError, papabase, () => now_.value, online_);
     cards.contents = match[0];
     store.contents = match[1];
     return settled();
@@ -147,7 +166,7 @@ Vitest$1.Given("an {string} training app", (param, status) => {
     cards.contents = MakeWorld.makeSync(Vitest$1.toRecords(table), () => now_.value, online_);
   });
   step("deck {string} is in local db", deck => {
-    let match = MakeWorld.make(dexme, undefined, undefined, undefined, undefined, undefined, undefined, undefined, papabase, () => now_.value, online_);
+    let match = MakeWorld.make(dexme, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, papabase, () => now_.value, online_);
     let app = match[0];
     let close = Tilia.observe(() => {
       app.array(query(undefined, deck));
@@ -186,6 +205,18 @@ Vitest$1.Given("an {string} training app", (param, status) => {
     ];
   });
   step("the remote stops rejecting {string}", id => Stdlib_Dict.$$delete(rules.rejects, id));
+  step("the remote checks the version that a write started from", () => {
+    rules.held = id => papabase._select(card => card.id === id)[0];
+  });
+  step("the remote writes into the base of a push", () => {
+    push.careless = true;
+  });
+  let sentBase = id => MakeWorld.Rules.opBase(Stdlib_Option.getOrThrow(push.sent[id], `no push of "` + id + `"`));
+  step("the push of {string} should start from", (id, table) => {
+    let expected = Vitest$1.toRecords(table);
+    Vitest.expect(sentBase(id)).toMatchObject(expected[0]);
+  });
+  step("the push of {string} should have no base", id => Vitest.expect(sentBase(id)).toBe(undefined));
   step("the remote replies out of order", () => {
     rules.reversed = true;
   });
@@ -199,6 +230,7 @@ Vitest$1.Given("an {string} training app", (param, status) => {
     ];
   });
   step("the remote push should have been attempted {number} time(s)", count => Vitest.expect(push.attempts).toBe(count | 0));
+  step("push {number} should have {string}", (n, ids) => Vitest.expect(push.batches[(n | 0) - 1 | 0]).toBe(ids));
   let openDeck = query => {
     opened.contents = "deck";
     closeDeck.contents = Tilia.observe(() => {
@@ -250,6 +282,7 @@ Vitest$1.Given("an {string} training app", (param, status) => {
   });
   step("I close the deck", () => closeDeck.contents());
   step("the screen should show {string}", row => Vitest.expect(painted.contents).toContain(row));
+  step("the screen should not show {string}", row => Vitest.expect(painted.contents.includes(row)).toBe(false));
   step("I should see loading", () => {
     let match = opened.contents;
     if (match === "one") {
@@ -381,20 +414,27 @@ Vitest$1.Given("an {string} training app", (param, status) => {
       dexme.entries.delete(entry.key);
     });
   });
+  step("another tab stores", table => {
+    Vitest$1.toRecords(table).forEach(card => MakeWorld.DexmeKv.make(dexme).set(TiliaQuery.Store.rowTag, card.id, JSON.stringify(card)));
+  });
   step("the app has no persistence", () => {
     cards.contents.dispose();
-    let match = MakeWorld.make(undefined, undefined, live, push, rules, merge, undefined, onError, papabase, () => now_.value, online_);
+    let match = MakeWorld.make(undefined, undefined, undefined, undefined, undefined, live, push, rules, merge, undefined, onError, papabase, () => now_.value, online_);
     cards.contents = match[0];
     store.contents = match[1];
   });
   step("the app describes its backend by outcomes", () => {
     cards.contents.dispose();
-    let match = MakeWorld.makeOutcomes(dexme, merge, papabase, () => now_.value, online_);
+    let match = MakeWorld.makeOutcomes(dexme, disk, merge, papabase, () => now_.value, online_);
     cards.contents = match[0];
     store.contents = match[1];
   });
   step("the local store has an index", () => {
     indexed.contents = true;
+  });
+  step("the local store has an index that certifies nothing", () => {
+    indexed.contents = true;
+    certain.contents = false;
   });
   step("onError should have received {string} for {string}", (message, deck) => {
     let expected = query(undefined, deck);
@@ -410,6 +450,76 @@ Vitest$1.Given("an {string} training app", (param, status) => {
   step("I upsert", table => {
     Vitest$1.toRecords(table).forEach(card => store.contents.upsert(card));
   });
+  let upsertAll = table => {
+    Vitest$1.toRecords(table).forEach(card => store.contents.upsert(card));
+  };
+  step("I upsert in one transaction", table => store.contents.transaction(() => upsertAll(table)));
+  step("I upsert in a transaction in a transaction", table => store.contents.transaction(() => {
+    Vitest$1.toRecords(table).forEach(card => store.contents.transaction(() => store.contents.upsert(card)));
+  }));
+  step("I remove {string} and upsert in one transaction", (id, table) => store.contents.transaction(() => {
+    store.contents.remove(id);
+    upsertAll(table);
+  }));
+  let inside = {
+    contents: []
+  };
+  step("I read the {string} deck in a transaction after I upsert", (deck, table) => store.contents.transaction(() => {
+    upsertAll(table);
+    let match = cards.contents.array(query(undefined, deck));
+    if (typeof match !== "object" || match.state !== "loaded") {
+      return;
+    } else {
+      inside.contents = match.data.map(card => card.id);
+      return;
+    }
+  }));
+  step("that read should have {string}", id => Vitest.expect(inside.contents).toContain(id));
+  let failing = act => Vitest.expect(MakeWorld.throwsItsOwn(store.contents.transaction, act)).toBe(true);
+  step("a transaction throws after I upsert", table => failing(() => upsertAll(table)));
+  step("a transaction throws after I remove {string}", id => failing(() => store.contents.remove(id)));
+  let throwing = async (deck, act) => {
+    let runs = {
+      contents: 0
+    };
+    let close = Tilia.observe(() => {
+      let match = cards.contents.array(query(undefined, deck));
+      if (typeof match === "object" && match.state === "loaded") {
+        match.data.forEach(card => Vitest.expect(card.seen + card.english).toContain(card.english));
+      }
+      runs.contents = runs.contents + 1 | 0;
+      if (runs.contents <= 1) {
+        return;
+      }
+      throw {
+        RE_EXN_ID: "Invalid_argument",
+        _1: "the view throws",
+        Error: new Error()
+      };
+    });
+    await survive(act);
+    Vitest.expect(runs.contents).toBe(2);
+    return close();
+  };
+  step("a view of the {string} deck throws when I upsert", (deck, table) => throwing(deck, () => {
+    Vitest$1.toRecords(table).forEach(card => store.contents.upsert(card));
+  }));
+  step("a view of the {string} deck throws when I remove {string}", (deck, id) => throwing(deck, () => store.contents.remove(id)));
+  step("a view of the {string} deck throws when the subscription changes", (deck, table) => throwing(deck, () => store.contents.receive.changed(Vitest$1.toRecords(table))));
+  step("a view of the {string} deck throws when the remote answers", deck => throwing(deck, network.flush));
+  let runs = {
+    contents: 0
+  };
+  step("I count the runs of a view of the {string} deck", deck => {
+    Tilia.observe(() => {
+      let match = cards.contents.array(query(undefined, deck));
+      if (typeof match === "object" && match.state === "loaded") {
+        match.data.forEach(card => Vitest.expect(card.seen).toBe(card.seen));
+      }
+      runs.contents = runs.contents + 1 | 0;
+    });
+  });
+  step("the view should have run {number} time(s)", count => Vitest.expect(runs.contents).toBe(count));
   step("I edit the english of {string} in place to {string}", (id, english) => {
     let match = view.contents;
     if (typeof match !== "object") {
@@ -581,6 +691,7 @@ Vitest$1.Given("an {string} training app", (param, status) => {
     retried.contents = rejection;
     store.contents.retry(rejection);
   });
+  step("a transaction throws after I retry the rejection for {string}", id => failing(() => store.contents.retry(findRejection(id))));
   step("the retried rejection should still show english {string}", english => {
     let rejection = Stdlib_Option.getOrThrow(retried.contents, "no rejection was retried");
     let card;
@@ -734,11 +845,63 @@ Vitest$1.Given("an {string} training app", (param, status) => {
   step("the source teardown should have run {number} time(s)", count => Vitest.expect(live.cleanups).toBe(count | 0));
   step("the remote fetch should have run {number} time(s)", count => Vitest.expect(live.fetches).toBe(count | 0));
   step("I dispose the app", () => cards.contents.dispose());
+  step("every transaction aborts", () => {
+    disk.aborted = true;
+  });
+  step("transactions succeed again", () => {
+    disk.aborted = false;
+  });
+  step("the reads of local storage are held", () => {
+    disk.held = [];
+  });
+  let answer = async (count, disk) => {
+    let held = Stdlib_Option.getOrThrow(disk.held, "no read is held");
+    for (let _for = 1; _for <= count; ++_for) {
+      Stdlib_Option.getOrThrow(held.shift(), "no read is held")();
+      await settled();
+    }
+  };
+  step("the next {number} reads of local storage answer", count => answer(count | 0, disk));
+  let release = async disk => {
+    while (Stdlib_Option.mapOr(disk.held, 0, prim => prim.length) > 0) {
+      await answer(1, disk);
+    };
+    disk.held = undefined;
+  };
+  step("the reads of local storage answer", () => release(disk));
+  step("the answers of the index are held", () => {
+    index.held = [];
+  });
+  step("the index answers", () => release(index));
+  let cleared = {
+    contents: "not asked"
+  };
+  step("I clear the store", () => {
+    cleared.contents = "running";
+    Stdlib_Promise.$$catch(store.contents.clear().then(() => {
+      cleared.contents = "over";
+    }), async param => {
+      cleared.contents = "failed";
+    });
+    return settled();
+  });
+  step("a view of the {string} deck throws when I clear the store", deck => throwing(deck, () => {
+    Stdlib_Promise.$$catch(store.contents.clear().then(() => {
+      cleared.contents = "over";
+    }), async param => {
+      cleared.contents = "failed";
+    });
+  }));
+  step("the clear should not be over", () => Vitest.expect(cleared.contents).toBe("running"));
+  step("the clear should be over", () => Vitest.expect(cleared.contents).toBe("over"));
+  step("the clear should have failed", () => Vitest.expect(cleared.contents).toBe("failed"));
+  step("local storage should be empty", () => Vitest.expect(dexme.entries._select(entry => !entry.key.startsWith(MakeWorld.DexmeKv.prefix("era"))).map(entry => entry.key)).toEqual([]));
 });
 
 export {
   stripRemote,
   stripKind,
+  survive,
   numericVersion,
 }
-/*  Not a pure module */
+/* survive Not a pure module */

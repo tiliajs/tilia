@@ -7,6 +7,7 @@ import * as TiliaQuery from "../src/TiliaQuery.mjs";
 import * as Stdlib_Dict from "@rescript/runtime/lib/es6/Stdlib_Dict.js";
 import * as Vitest$1 from "@epure/vitest";
 import * as Stdlib_Option from "@rescript/runtime/lib/es6/Stdlib_Option.js";
+import * as Stdlib_Promise from "@rescript/runtime/lib/es6/Stdlib_Promise.js";
 import * as TiliaQueryWorker from "../src/TiliaQueryWorker.mjs";
 
 function soon(f) {
@@ -15,28 +16,96 @@ function soon(f) {
 
 let locks = {};
 
-let install = (function install(locks) {
+let errors = [];
+
+let lock = (function lock(starting) {
+  const owners = new Map(), queue = [];
+  let holder;
+  const grant = () => {
+    if (holder || !queue.length) return;
+    const mine = (holder = queue.shift());
+    const done = (settle) => (value) => {
+      settle(value);
+      if (holder === mine) {
+        holder = undefined;
+        grant();
+      }
+    };
+    Promise.resolve()
+      .then(() => owners.get(mine.hold).alive && mine.hold())
+      .then(done(mine.resolve), done(mine.reject));
+  };
+  const lock = {
+    quiet: false,
+    request: (options, hold) =>
+      new Promise((resolve, reject) => {
+        if (!owners.has(hold)) owners.set(hold, starting());
+        const mine = {hold, resolve, reject};
+        if (options.steal) {
+          const before = holder;
+          holder = undefined;
+          queue.unshift(mine);
+          grant();
+          // It hears so in its own time.
+          setTimeout(() => lock.quiet || before?.reject(new Error("stolen")), 0);
+        } else {
+          queue.push(mine);
+          options.signal.addEventListener("abort", () => {
+            const i = queue.indexOf(mine);
+            if (i >= 0) {
+              queue.splice(i, 1);
+              reject(options.signal.reason);
+            }
+          });
+          grant();
+        }
+      }),
+    expire: () => queue.splice(0).forEach(({reject}) => reject(new Error("limit"))),
+    release: (worker) => {
+      if (holder && owners.get(holder.hold) === worker) {
+        holder = undefined;
+        grant();
+      }
+    },
+  };
+  return lock;
+});
+
+let install = (function install(locks, errors) {
   const listeners = new Set();
   Object.defineProperty(globalThis.navigator, "locks", {
     configurable: true,
-    value: {
-      request: (name, _options, taken) =>
-        new Promise((_, reject) => locks[name](taken, () => reject(new Error("stolen")))),
-    },
+    value: {request: (name, options, hold) => locks[name](options, hold)},
   });
   globalThis.BroadcastChannel = class {
     constructor(name) { this.name = name; listeners.add(this); }
     postMessage(data) {
       for (const other of listeners) {
         if (other !== this && other.name === this.name) {
-          Promise.resolve().then(() => other.onmessage?.({data}));
+          Promise.resolve().then(() => listeners.has(other) && other.onmessage?.({data}));
         }
       }
     }
   };
+  const error = console.error;
+  console.error = (...said) =>
+    String(said[0]).startsWith("\`keep\`") ? errors.push(said[0]) : error(...said);
+  // What closes the channels of the worker that was made last.
+  return () => {
+    const last = [...listeners].slice(-2);
+    return () => last.forEach((channel) => listeners.delete(channel));
+  };
 });
 
-install(locks);
+let lastChannels = install(locks, errors);
+
+let allow = (function allow() {
+  const all = process.listeners("unhandledRejection");
+  process.removeAllListeners("unhandledRejection");
+  process.once("unhandledRejection", () =>
+    all.forEach((listener) => process.on("unhandledRejection", listener))
+  );
+});
 
 let count = {
   contents: 0
@@ -56,11 +125,24 @@ function makePort(postMessage, closeOpt) {
   };
 }
 
+let patient = (function patient(port) {
+  let listener;
+  const early = [];
+  Object.defineProperty(port, "onmessage", {
+    get: () => listener ?? ((message) => early.push(message)),
+    set: (to) => {
+      listener = to;
+      early.splice(0).forEach((message) => to(message));
+    },
+  });
+  return port;
+});
+
 function paint(card) {
   return card.id + ` ` + card.translation + ` ` + card.seen;
 }
 
-Vitest$1.Given("an {string} training app in a worker", (param, status) => {
+function world(param, scoped, status) {
   let step = param.step;
   let match = Tilia.signal(status === "online");
   let setOnline = match[1];
@@ -74,46 +156,106 @@ Vitest$1.Given("an {string} training app in a worker", (param, status) => {
   let live = MakeWorld.Live.make(network);
   let push = MakeWorld.Push.make();
   let rules = MakeWorld.Rules.make();
+  let decks = MakeWorld.Decks.make(papabase);
+  let disk = MakeWorld.Disk.make();
+  let slow = {};
+  let broken = {
+    contents: false
+  };
+  let inner = {
+    contents: undefined
+  };
   let browser = {
     workers: [],
     held: undefined,
-    owner: undefined,
+    wire: undefined,
     starting: undefined
   };
   count.contents = count.contents + 1 | 0;
   let name = `cards ` + count.contents.toString();
-  locks[`@tilia/query ` + name] = (taken, lost) => {
-    let running = Stdlib_Option.getOrThrow(browser.starting, undefined);
-    let before = browser.owner;
-    browser.owner = [
-      running,
-      lost
-    ];
-    soon(() => {
-      if (before !== undefined) {
-        let match = before[0].alive;
-        if (match) {
-          before[1]();
-        }
-      }
-      if (running.alive) {
-        return taken();
-      }
-    });
+  let lock$1 = lock(() => Stdlib_Option.getOrThrow(browser.starting, undefined));
+  locks[`@tilia/query ` + name] = lock$1.request;
+  let owner = {
+    contents: undefined
   };
-  let setup = () => ({
-    id: MakeWorld.id,
-    matches: MakeWorld.matches,
-    store: TiliaQuery.Store.custom({
-      remote: MakeWorld.Push.wrap(push, MakeWorld.Rules.wrap(rules, network, MakeWorld.Live.wrap(live, papabase, MakeWorld.PapabaseAdaptor.make(papabase, online)))),
-      persist: MakeWorld.DexmeKv.make(dexme),
-      merge: TiliaQuery.Store.byMember({
-        ignore: ["version"]
-      })
-    }),
-    now: () => now.value,
-    sort: _query => (array => array.toSorted(MakeWorld.sortBySeen))
-  });
+  let setup = worker => {
+    let remote = MakeWorld.Push.wrap(push, MakeWorld.Rules.wrap(rules, network, MakeWorld.Live.wrap(live, papabase, MakeWorld.PapabaseAdaptor.make(papabase, online))));
+    let kv = MakeWorld.DexmeKv.make(dexme);
+    let robbed = {
+      contents: () => {}
+    };
+    return {
+      id: MakeWorld.id,
+      matches: MakeWorld.matches,
+      store: TiliaQuery.Store.custom({
+        remote: {
+          online: remote.online,
+          fetch: remote.fetch,
+          push: (ops, channel) => {
+            if (!worker.alive) {
+              return;
+            }
+            if (broken.contents) {
+              broken.contents = false;
+              throw {
+                RE_EXN_ID: "Invalid_argument",
+                _1: "the push of the app is broken",
+                Error: new Error()
+              };
+            }
+            remote.push(ops, channel);
+          }
+        },
+        persist: MakeWorld.Disk.wrap(disk, {
+          get: (tag, keys, set) => kv.get(tag, keys, values => {
+            if (worker.alive) {
+              return set(values);
+            }
+          }),
+          keys: (tag, set) => kv.keys(tag, keys => {
+            let waiting = slow[worker.version];
+            if (waiting !== undefined) {
+              waiting.push(() => set(keys));
+              return;
+            } else {
+              return set(keys);
+            }
+          }),
+          set: (tag, key, value) => {
+            if (!worker.alive) {
+              return;
+            }
+            let owner$1 = owner.contents;
+            if (owner$1 !== undefined && owner$1 !== worker) {
+              return soon(() => robbed.contents());
+            } else {
+              return kv.set(tag, key, value);
+            }
+          },
+          own: lost => {
+            owner.contents = worker;
+            robbed.contents = lost;
+          }
+        }),
+        merge: TiliaQuery.Store.byMember({
+          ignore: ["version"]
+        }),
+        scopes: scoped ? ({
+            scope: param => {
+              let deck = param.deck;
+              if (deck === "") {
+                return;
+              } else {
+                return deck;
+              }
+            },
+            follow: MakeWorld.Decks.follow(decks)
+          }) : undefined
+      }),
+      now: () => now.value,
+      sort: _query => (array => array.toSorted(MakeWorld.sortBySeen))
+    };
+  };
   let running = version => {
     let worker = browser.workers.find(worker => {
       if (worker.alive) {
@@ -129,22 +271,38 @@ Vitest$1.Given("an {string} training app in a worker", (param, status) => {
       version: version,
       alive: true,
       connect: param => {},
-      tick: () => {}
+      tick: () => {},
+      mute: () => {}
     };
     browser.starting = worker$1;
-    worker$1.tick = TiliaQueryWorker.serve(setup(), name);
+    let config = setup(worker$1);
+    let store = (schema, binding) => {
+      let match = config.store(schema, binding);
+      let store$1 = match[1];
+      inner.contents = store$1;
+      return [
+        match[0],
+        store$1
+      ];
+    };
+    let newrecord = {...config};
+    worker$1.tick = TiliaQueryWorker.serve((newrecord.store = store, newrecord), name);
+    worker$1.mute = lastChannels();
     worker$1.connect = connector();
     browser.workers.push(worker$1);
     return worker$1;
   };
   let asked = {};
+  let unheard = {};
+  let lists = {};
   let tabs = {};
   let tab = name => Stdlib_Option.getOrThrow(tabs[name], `no tab "` + name + `"`);
   let settled = () => new Promise((resolve, param) => {
     setTimeout(() => resolve(), 0);
   });
-  let openTab = (deckOpt, name, version) => {
+  let openTab = (deckOpt, aloneOpt, name, version) => {
     let deck = deckOpt !== undefined ? deckOpt : "spanish";
+    let alone = aloneOpt !== undefined ? aloneOpt : false;
     let replaced = {
       contents: () => {}
     };
@@ -154,53 +312,74 @@ Vitest$1.Given("an {string} training app in a worker", (param, status) => {
     let match = TiliaQuery.make({
       id: MakeWorld.id,
       matches: MakeWorld.matches,
-      store: TiliaQueryWorker.shared(extra => {
-        let worker = running(version);
-        let closed = {
-          contents: false
-        };
-        let outside = {
-          contents: undefined
-        };
-        let inside = makePort(data => {
-          let deliver = () => {
-            if (!closed.contents) {
-              return Stdlib_Option.forEach(outside.contents, port => port.onmessage({
-                data: data
-              }));
-            }
+      store: alone ? setup({
+          version: version,
+          alive: true,
+          connect: param => {},
+          tick: () => {},
+          mute: () => {}
+        }).store : TiliaQueryWorker.shared(extra => {
+          let worker = running(version);
+          let closed = {
+            contents: false
           };
-          if (!worker.alive) {
-            return;
-          }
-          let held = browser.held;
-          if (held !== undefined) {
-            held.push(deliver);
-            return;
-          } else {
-            return soon(deliver);
-          }
-        }, undefined);
-        let port = makePort(data => {
-          if (data.includes(`"Find"`)) {
-            asked[name] = Stdlib_Option.getOr(asked[name], 0) + 1 | 0;
-          }
-          soon(() => {
-            if (worker.alive) {
-              return inside.onmessage({
-                data: data
-              });
+          let outside = {
+            contents: undefined
+          };
+          let inside = patient(makePort(data => {
+            let hear = () => {
+              if (closed.contents) {
+                return;
+              }
+              if (data.includes(`"Scopes"`)) {
+                lists[name] = Stdlib_Option.getOr(lists[name], 0) + 1 | 0;
+              }
+              let wire = browser.wire;
+              let data$1 = wire !== undefined ? data.replace(`"wire":1`, `"wire":` + wire) : data;
+              Stdlib_Option.forEach(outside.contents, port => port.onmessage({
+                data: data$1
+              }));
+            };
+            let deliver = () => {
+              let waiting = unheard[name];
+              if (waiting !== undefined) {
+                waiting.push(hear);
+                return;
+              } else {
+                return hear();
+              }
+            };
+            if (!worker.alive) {
+              return;
             }
+            let held = browser.held;
+            if (held !== undefined) {
+              held.push(deliver);
+              return;
+            } else {
+              return soon(deliver);
+            }
+          }, undefined));
+          let port = makePort(data => {
+            if (data.includes(`"Find"`)) {
+              asked[name] = Stdlib_Option.getOr(asked[name], 0) + 1 | 0;
+            }
+            soon(() => {
+              if (worker.alive) {
+                return inside.onmessage({
+                  data: data
+                });
+              }
+            });
+          }, () => {
+            closed.contents = true;
           });
-        }, () => {
-          closed.contents = true;
-        });
-        outside.contents = port;
-        worker.connect(inside);
-        return {
-          port: port
-        };
-      }, () => replaced.contents()),
+          outside.contents = port;
+          worker.connect(inside);
+          return {
+            port: port
+          };
+        }, () => replaced.contents()),
       now: () => now.value,
       sort: _query => (array => array.toSorted(MakeWorld.sortBySeen)),
       onError: (param, message) => failed.contents(message)
@@ -213,7 +392,8 @@ Vitest$1.Given("an {string} training app in a worker", (param, status) => {
       painted: [],
       replaced: 0,
       errors: [],
-      close: () => {}
+      close: () => {},
+      cleared: "not asked"
     };
     replaced.contents = () => {
       tab.replaced = tab.replaced + 1 | 0;
@@ -236,14 +416,51 @@ Vitest$1.Given("an {string} training app in a worker", (param, status) => {
     tabs[name] = tab;
     return settled();
   };
+  let row = (name, id) => {
+    let match = tab(name).view;
+    if (typeof match !== "object") {
+      throw {
+        RE_EXN_ID: "Invalid_argument",
+        _1: "the deck is not loaded",
+        Error: new Error()
+      };
+    }
+    if (match.state === "loaded") {
+      return Stdlib_Option.getOrThrow(match.data.find(card => card.id === id), `no card "` + id + `"`);
+    }
+    throw {
+      RE_EXN_ID: "Invalid_argument",
+      _1: "the deck is not loaded",
+      Error: new Error()
+    };
+  };
   step("a set of language cards on a remote", table => {
     Vitest$1.toRecords(table).forEach(card => {
       papabase.upsert(card);
     });
   });
-  step("tab {string} opens the deck", name => openTab(undefined, name, "1"));
-  step("tab {string} opens the {string} deck", (name, deck) => openTab(deck.toLowerCase(), name, "1"));
-  step("tab {string} opens the deck in a new version", name => openTab(undefined, name, "2"));
+  step("tab {string} opens the deck", name => openTab(undefined, undefined, name, "1"));
+  step("tab {string} opens the {string} deck", (name, deck) => openTab(deck.toLowerCase(), undefined, name, "1"));
+  step("tab {string} opens the deck in a new version", name => openTab(undefined, undefined, name, "2"));
+  step("tab {string} sets seen of {string} to {string} while tab {string} opens a new version", (name, id, seen, other) => {
+    let opened = openTab(undefined, undefined, other, "2");
+    let newrecord = {...row(name, id)};
+    tab(name).store.upsert((newrecord.seen = seen, newrecord));
+    return opened;
+  });
+  step("tab {string} opens the deck in a newer version", name => openTab(undefined, undefined, name, "3"));
+  step("tab {string} opens the {string} deck in a new version", (name, deck) => openTab(deck.toLowerCase(), undefined, name, "2"));
+  step("tab {string} opens the deck with its store in the page", name => openTab(undefined, true, name, "1"));
+  step("tab {string} opens the deck and receives", (name, table) => {
+    let opened = openTab(undefined, undefined, name, "1");
+    tab(name).store.receive.changed(Vitest$1.toRecords(table));
+    return opened;
+  });
+  step("tab {string} opens the deck and writes", (name, table) => {
+    let opened = openTab(undefined, undefined, name, "1");
+    Vitest$1.toRecords(table).forEach(card => tab(name).store.upsert(card));
+    return opened;
+  });
   let advance = ms => {
     setNow(now.value + ms);
     network.flush();
@@ -292,10 +509,39 @@ Vitest$1.Given("an {string} training app in a worker", (param, status) => {
     held.forEach(deliver => deliver());
     return await settled();
   });
+  let stop = worker => {
+    worker.alive = false;
+    worker.mute();
+    lock$1.release(worker);
+  };
   step("the browser stops the worker", () => {
+    browser.workers.forEach(stop);
+  });
+  step("the browser stops the new worker", () => {
+    browser.workers.filter(worker => worker.version === "2").forEach(stop);
+  });
+  step("the worker of version {string} hears no other worker", version => {
     browser.workers.forEach(worker => {
-      worker.alive = false;
+      if (worker.version === version) {
+        return worker.mute();
+      }
     });
+  });
+  step("the browser freezes the worker of version {string}", version => {
+    browser.workers.forEach(worker => {
+      if (worker.version === version) {
+        return worker.mute();
+      }
+    });
+    lock$1.quiet = true;
+  });
+  step("the old worker has had its time", async () => {
+    lock$1.expire();
+    await settled();
+    return await settled();
+  });
+  step("the workers speak version {string} of the messages", wire => {
+    browser.wire = wire;
   });
   step("{number} worker(s) should have started", count => Vitest.expect(browser.workers.length).toBe(count | 0));
   step("tab {string} disappears", name => {
@@ -303,31 +549,26 @@ Vitest$1.Given("an {string} training app in a worker", (param, status) => {
     Stdlib_Dict.$$delete(tabs, name);
   });
   let frozen = {};
+  let deafen = name => {
+    unheard[name] = [];
+  };
+  let listen = async name => {
+    let waiting = Stdlib_Option.getOrThrow(unheard[name], undefined);
+    Stdlib_Dict.$$delete(unheard, name);
+    waiting.forEach(hear => hear());
+    return await settled();
+  };
+  step("the replies to tab {string} are held", deafen);
+  step("the replies to tab {string} arrive", listen);
   step("tab {string} freezes", name => {
+    deafen(name);
     frozen[name] = tab(name);
     Stdlib_Dict.$$delete(tabs, name);
   });
   step("tab {string} wakes up", name => {
     tabs[name] = Stdlib_Option.getOrThrow(frozen[name], undefined);
+    return listen(name);
   });
-  let row = (name, id) => {
-    let match = tab(name).view;
-    if (typeof match !== "object") {
-      throw {
-        RE_EXN_ID: "Invalid_argument",
-        _1: "the deck is not loaded",
-        Error: new Error()
-      };
-    }
-    if (match.state === "loaded") {
-      return Stdlib_Option.getOrThrow(match.data.find(card => card.id === id), `no card "` + id + `"`);
-    }
-    throw {
-      RE_EXN_ID: "Invalid_argument",
-      _1: "the deck is not loaded",
-      Error: new Error()
-    };
-  };
   step("tab {string} sets seen of {string} to {string}", async (name, id, seen) => {
     let newrecord = {...row(name, id)};
     tab(name).store.upsert((newrecord.seen = seen, newrecord));
@@ -372,11 +613,28 @@ Vitest$1.Given("an {string} training app in a worker", (param, status) => {
       Error: new Error()
     };
   });
-  step("tab {string} should have asked {number} time(s)", (name, count) => Vitest.expect(asked[name]).toEqual(count | 0));
+  step("tab {string} should have asked {number} time(s)", (name, count) => Vitest.expect(Stdlib_Option.getOr(asked[name], 0)).toBe(count | 0));
   step("the remote is failing with {string}", message => papabase._failing(message));
   step("tab {string} should have been told {string}", (name, message) => Vitest.expect(tab(name).errors).toContain(message));
   step("tab {string} writes", async (name, table) => {
     Vitest$1.toRecords(table).forEach(card => tab(name).store.upsert(card));
+    return await settled();
+  });
+  step("tab {string} writes in one transaction", async (name, table) => {
+    let match = tab(name);
+    let store = match.store;
+    store.transaction(() => {
+      Vitest$1.toRecords(table).forEach(card => store.upsert(card));
+    });
+    return await settled();
+  });
+  step("a transaction of tab {string} throws after it writes", async (name, table) => {
+    let match = tab(name);
+    let store = match.store;
+    let write = () => {
+      Vitest$1.toRecords(table).forEach(card => store.upsert(card));
+    };
+    Vitest.expect(MakeWorld.throwsItsOwn(store.transaction, write)).toBe(true);
     return await settled();
   });
   step("tab {string} should be offline with no data", name => Vitest.expect(tab(name).view).toMatchObject({
@@ -418,17 +676,150 @@ Vitest$1.Given("an {string} training app in a worker", (param, status) => {
   step("the remote fetch should have run {number} time(s)", count => Vitest.expect(live.fetches).toBe(count | 0));
   step("the source teardown should have run {number} time(s)", count => Vitest.expect(live.cleanups).toBe(count | 0));
   step("the remote push should have been attempted {number} time(s)", count => Vitest.expect(push.attempts).toBe(count | 0));
+  step("push {number} should have {string}", (n, ids) => Vitest.expect(push.batches[(n | 0) - 1 | 0]).toBe(ids));
+  step("the push of {string} should have no base", id => Vitest.expect(MakeWorld.Rules.opBase(Stdlib_Option.getOrThrow(push.sent[id], undefined))).toBe(undefined));
+  step("the next push throws", () => {
+    broken.contents = true;
+    allow();
+  });
   step("the remote should have {string}", card => Vitest.expect(papabase._select(param => true).map(paint)).toContain(card));
   step("the remote should not have {string}", id => Vitest.expect(papabase._select(card => card.id === id).length).toBe(0));
-});
+  let clear = name => {
+    let tab$1 = tab(name);
+    tab$1.cleared = "asked";
+    Stdlib_Promise.$$catch(tab$1.store.clear().then(() => {
+      tab$1.cleared = "over";
+    }), async param => {
+      tab$1.cleared = "failed";
+    });
+    return settled();
+  };
+  step("tab {string} clears the store", clear);
+  step("tab {string} opens the deck and clears the store", name => {
+    openTab(undefined, undefined, name, "1");
+    return clear(name);
+  });
+  step("the clear of tab {string} should be over", name => Vitest.expect(tab(name).cleared).toBe("over"));
+  step("the clear of tab {string} should not be over", name => Vitest.expect(tab(name).cleared).toBe("asked"));
+  step("the clear of tab {string} should have failed", name => Vitest.expect(tab(name).cleared).toBe("failed"));
+  let entries = tag => dexme.entries._select(entry => entry.key.startsWith(MakeWorld.DexmeKv.prefix(tag)));
+  let stored = () => entries(TiliaQuery.Store.rowTag).map(entry => JSON.parse(entry.value));
+  step("local should have {string}", card => Vitest.expect(stored().map(paint)).toContain(card));
+  step("local should not have {string}", id => Vitest.expect(stored().some(card => card.id === id)).toBe(false));
+  step("local storage should be empty", () => Vitest.expect(dexme.entries._select(entry => !entry.key.startsWith(MakeWorld.DexmeKv.prefix("era"))).map(entry => entry.key)).toEqual([]));
+  step("the browser deletes local storage", () => {
+    dexme.entries._select(param => true).forEach(entry => {
+      dexme.entries.delete(entry.key);
+    });
+  });
+  step("the app clears the store in the worker", () => {
+    Stdlib_Option.getOrThrow(inner.contents, undefined).clear();
+  });
+  step("every transaction aborts", () => {
+    disk.aborted = true;
+  });
+  step("transactions succeed again", () => {
+    disk.aborted = false;
+  });
+  step("the worker of version {string} is slow to read the keys", version => {
+    slow[version] = [];
+  });
+  step("the worker of version {string} reads the keys", async version => {
+    let waiting = Stdlib_Option.getOrThrow(slow[version], undefined);
+    Stdlib_Dict.$$delete(slow, version);
+    waiting.forEach(read => read());
+    return await settled();
+  });
+  step("the reads of local storage are held", () => {
+    disk.held = [];
+  });
+  let answer = async () => {
+    let held = Stdlib_Option.getOrThrow(disk.held, "no read is held");
+    Stdlib_Option.getOrThrow(held.shift(), "no read is held")();
+    return await settled();
+  };
+  step("the next {number} read(s) of local storage answer", async count => {
+    for (let _for = 1, _for_finish = count | 0; _for <= _for_finish; ++_for) {
+      await answer();
+    }
+  });
+  step("the reads of local storage answer", async () => {
+    while (Stdlib_Option.mapOr(disk.held, 0, prim => prim.length) > 0) {
+      await answer();
+    };
+    disk.held = undefined;
+    return await settled();
+  });
+  let scopes = name => Stdlib_Option.getOrThrow(tab(name).store.scopes, "no scopes");
+  let act = async f => {
+    f();
+    return await settled();
+  };
+  step("tab {string} keeps the {string} deck", (name, deck) => act(() => scopes(name).keep(deck.toLowerCase())));
+  step("tab {string} releases the {string} deck", (name, deck) => act(() => scopes(name).release(deck.toLowerCase())));
+  step("tab {string} drops the {string} deck", (name, deck) => act(() => scopes(name).drop(deck.toLowerCase())));
+  let claims = async (name, deck, expected) => {
+    let claim = () => Stdlib_Option.map(scopes(name).kept[deck.toLowerCase()], claim => claim);
+    let turns = 0;
+    while (claim() !== expected && turns < 50) {
+      turns = turns + 1 | 0;
+      await new Promise((resolve, param) => {
+        setTimeout(() => resolve(), 5);
+      });
+    };
+    return Vitest.expect(claim()).toEqual(expected);
+  };
+  step("tab {string} should keep {string} as {string}", (name, deck, claim) => claims(name, deck, claim));
+  step("tab {string} should not keep {string}", (name, deck) => claims(name, deck, undefined));
+  step("tab {string} should already keep no deck", name => Vitest.expect(Object.keys(scopes(name).kept)).toEqual([]));
+  step("tab {string} should have scopes", name => Vitest.expect(tab(name).store.scopes !== undefined).toBe(true));
+  step("tab {string} should have no scopes", name => Vitest.expect(tab(name).store.scopes === undefined).toBe(true));
+  step("the console of the worker should say {string}", message => Vitest.expect(errors).toContain(message));
+  step("the lists of kept decks are counted from now", async () => {
+    await new Promise((resolve, param) => {
+      setTimeout(() => resolve(), 100);
+    });
+    Object.keys(lists).forEach(name => Stdlib_Dict.$$delete(lists, name));
+  });
+  step("tab {string} should have heard {number} list(s) of kept decks", async (name, count) => {
+    await new Promise((resolve, param) => {
+      setTimeout(() => resolve(), 100);
+    });
+    return Vitest.expect(Stdlib_Option.getOr(lists[name], 0)).toBe(count | 0);
+  });
+  let at = deck => (param => param[0] === deck.toLowerCase());
+  step("the follow of {string} should have opened {number} time(s)", (deck, count) => Vitest.expect(decks.opened.filter(at(deck)).length).toBe(count | 0));
+  step("the follow teardown of {string} should have run {number} time(s)", (deck, count) => Vitest.expect(decks.closed.filter(closed => closed === deck.toLowerCase()).length).toBe(count | 0));
+  step("the follow of {string} does not say that it is live", deck => {
+    decks.quiet.add(deck.toLowerCase());
+  });
+  step("the follow of {string} says that it is live", async deck => {
+    let feed = decks.feeds.findLast(feed => feed.deck === deck.toLowerCase());
+    Stdlib_Option.getOrThrow(feed, undefined).channel.live();
+    return await settled();
+  });
+  step("the remote is updated with", table => {
+    Vitest$1.toRecords(table).forEach(card => {
+      papabase.upsert(card);
+    });
+  });
+}
+
+Vitest$1.Given("an {string} training app in a worker", (given, status) => world(given, false, status));
 
 export {
   soon,
   locks,
+  errors,
+  lock,
   install,
+  lastChannels,
+  allow,
   count,
   connector,
   makePort,
+  patient,
   paint,
+  world,
 }
-/*  Not a pure module */
+/* lastChannels Not a pure module */

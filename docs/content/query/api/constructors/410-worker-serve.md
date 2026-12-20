@@ -16,7 +16,7 @@ TypeScript exports `serve` from `@tilia/query/worker`; ReScript exposes it as `T
 
 It returns the heartbeat. Call it at least twice per refresh interval, in the worker: the [tick](api.html#tick) of a page does not reach it.
 
-`name` says whose outbox this is. Give each store of one origin its own name, and keep it from one version of the app to the next. A worker takes the name from the one that has it, so the new version starts to send when the old one stops.
+`name` says whose outbox this is. Give each store of one origin its own name, and keep it from one version of the app to the next. A new worker asks the one that has the name to stop, and starts to send when it has. After 5 seconds with no answer it takes the name.
 
 ```typescript
 // sync.ts: the whole worker. `setup` is the configuration the page imports too.

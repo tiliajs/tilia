@@ -56,6 +56,7 @@ type table = {
 
 type tx = {
   objectStore: string => table,
+  abort: unit => unit,
   mutable onerror: unit => unit,
   mutable onabort: unit => unit,
   mutable error: JsError.t,
@@ -73,8 +74,12 @@ type factory = {@as("open") openDatabase: (string, float) => request<database>}
 type t = {
   /** How many transactions it has asked for. */
   mutable transactions: int,
+  /** How many of them were for writing. */
+  mutable writes: int,
   /** While set, every transaction aborts. */
   mutable failing: bool,
+  /** The browser closed the connection: asking for a transaction throws. */
+  mutable closed: bool,
 }
 
 // IndexedDB's key order, for the keys this store uses: a string sorts before
@@ -118,7 +123,7 @@ let keyRange = {
   "bound": (lower, upper) => {lower, upper},
 }
 
-let answering = (produce: unit => 'a): request<'a> => {
+let answering = (asks: array<unit => unit>, produce: unit => 'a): request<'a> => {
   let request = {
     onsuccess: () => (),
     onerror: () => (),
@@ -126,7 +131,7 @@ let answering = (produce: unit => 'a): request<'a> => {
     result: %raw(`undefined`),
     error: JsError.make("not failed"),
   }
-  later(() => {
+  asks->Array.push(() => {
     request.result = produce()
     request.onsuccess()
   })
@@ -138,7 +143,7 @@ let answering = (produce: unit => 'a): request<'a> => {
  * the database refuse to open at all.
  */
 let make = (~failOpen=false, ()): t => {
-  let control = {transactions: 0, failing: false}
+  let control = {transactions: 0, writes: 0, failing: false, closed: false}
   let rows: dict<row> = Dict.make()
   let id = (key: array<string>) => JSON.stringifyAny(key)->Option.getOr("")
 
@@ -170,17 +175,17 @@ let make = (~failOpen=false, ()): t => {
 
   // A transaction's writes land together when it completes, and nowhere at
   // all when it aborts — which is the whole difference between the two.
-  let tableFor = (writes: array<unit => unit>) => {
+  let tableFor = (asks, writes: array<unit => unit>) => {
     get: key =>
-      answering(() =>
+      answering(asks, () =>
         switch rows->Dict.get(id(key)) {
         | Some(row) => Nullable.Value(row)
         | None => Nullable.Null
         }
       ),
-    getAll: range => answering(() => matching(range)->Array.map(((_, row)) => row)),
+    getAll: range => answering(asks, () => matching(range)->Array.map(((_, row)) => row)),
     getAllKeys: range =>
-      answering(() =>
+      answering(asks, () =>
         matching(range)->Array.map(((key, _)) =>
           switch key {
           | JSON.Array(parts) =>
@@ -199,25 +204,60 @@ let make = (~failOpen=false, ()): t => {
     remove: key => writes->Array.push(() => rows->Dict.delete(id(key))),
   }
 
+  // One transaction at a time, in the order they were asked for. It ends when
+  // the last answer asked for nothing more.
+  let queue: array<unit => unit> = []
+  let running = ref(false)
+  let rec next = () =>
+    switch queue->Array.shift {
+    | Some(job) =>
+      running := true
+      later(() => {
+        job()
+        next()
+      })
+    | None => running := false
+    }
+
   let database = {
     objectStoreNames: {contains: _ => true},
     createObjectStore: (_, _) => (),
-    transaction: (_, _) => {
+    transaction: (_, mode) => {
+      if control.closed {
+        JsError.throwWithMessage("the database connection is closing")
+      }
       control.transactions = control.transactions + 1
+      if mode === "readwrite" {
+        control.writes = control.writes + 1
+      }
       let writes = []
+      let asks = []
+      let aborted = ref(false)
       let tx = {
-        objectStore: _ => tableFor(writes),
+        objectStore: _ => tableFor(asks, writes),
+        abort: () => aborted := true,
         onerror: () => (),
         onabort: () => (),
         error: JsError.make("transaction aborted"),
       }
-      later(() =>
-        if control.failing {
+      let rec answer = () =>
+        switch asks->Array.shift {
+        | Some(ask) =>
+          ask()
+          answer()
+        | None => ()
+        }
+      queue->Array.push(() => {
+        answer()
+        if control.failing || aborted.contents {
           tx.onabort()
         } else {
           writes->Array.forEach(write => write())
         }
-      )
+      })
+      if !running.contents {
+        next()
+      }
       tx
     },
   }

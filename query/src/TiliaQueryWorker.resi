@@ -43,6 +43,11 @@ let serve: (
  * Two pages that edit one row before they see each other are merged member by
  * member; on the same member, the later write wins.
  *
+ * `scopes` is always there, because a page cannot see the configuration of the
+ * worker. When that one has no `scopes`, the worker says so in its console and
+ * keeps nothing. `clear` empties the store of every page, and what a page made
+ * before it heard of it is lost.
+ *
  * `replaced` is called when a new version of the app has taken over. This
  * page then shows what it last had. Its writes still go to the new worker,
  * but it must reload to read again: ask the person, or wait for a good

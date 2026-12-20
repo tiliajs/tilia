@@ -7,6 +7,7 @@ import * as TiliaQuerySchema from "./TiliaQuerySchema.mjs";
 let memory = TiliaQueryStore.Kv.make;
 
 function custom(param) {
+  let scopes = param.scopes;
   let expiry = param.expiry;
   let merge = param.merge;
   let lookup = param.lookup;
@@ -20,11 +21,13 @@ function custom(param) {
     remote: remote,
     persist: persist !== undefined ? persist : TiliaQueryStore.Kv.make(),
     lookup: lookup,
-    merge: merge
+    merge: merge,
+    scopes: scopes
   }, binding);
 }
 
 function make(param) {
+  let scopes = param.scopes;
   let expiry = param.expiry;
   let merge = param.merge;
   let lookup = param.lookup;
@@ -39,7 +42,8 @@ function make(param) {
     persist: persist,
     lookup: lookup,
     merge: merge,
-    expiry: expiry
+    expiry: expiry,
+    scopes: scopes
   })(schema, binding);
 }
 

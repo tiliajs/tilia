@@ -620,6 +620,429 @@ Feature: Language training app
     Then status should have 1 pending
     And status should have 0 rejected
 
+  # A row has one write out at a time. What the person does meanwhile waits, as
+  # its last state, and then starts from the row that the remote saved.
+
+  Scenario: quick edits of one card send the first and the last
+    When the app merges by member and ignores "version"
+    And the remote checks the version that a write started from
+    And I open the "Spanish" deck
+    And time passes
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 1    |
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 2    |
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 3    |
+    Then the remote push should have been attempted 1 time
+    And status should have 1 pending
+    And the screen should show "cat.es cat gato 3"
+    When time passes
+    Then the remote push should have been attempted 2 times
+    And the push of "cat.es" should start from
+      | id     | seen |
+      | cat.es | 1    |
+    And the screen should show "cat.es cat gato 3"
+    When time passes
+    Then status should have 0 pending
+    And status should have 0 rejected
+    And remote should have
+      | id     | english | translation | seen | version |
+      | cat.es | cat     | gato        | 3    | 3       |
+
+  Scenario: a write that waits takes what the remote changed in the row
+    When the app merges by member and ignores "version"
+    And the remote checks the version that a write started from
+    And I open the "Spanish" deck
+    And time passes
+    And the remote conflicts "cat.es" with
+      | id     | deck    | english | translation | seen | version |
+      | cat.es | spanish | Cat     | gato        | 0    | 1       |
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 1    |
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | el gato     | 1    |
+    And time passes
+    Then status should have 1 pending
+    And status should have 0 rejected
+    And the screen should show "cat.es Cat el gato 1"
+    When tick is called
+    And time passes
+    Then status should have 0 pending
+    And remote should have
+      | id     | english | translation | seen |
+      | cat.es | Cat     | el gato     | 1    |
+
+  Scenario: a card edited in place while its write is out is not lost
+    When the app gives no merge
+    And I open the "Spanish" deck
+    And time passes
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 1    |
+    And I edit the english of "cat.es" in place to "kitty"
+    And time passes
+    And time passes
+    Then status should have 0 pending
+    And remote should have
+      | id     | english | seen |
+      | cat.es | kitty   | 1    |
+
+  Scenario: a conflict has the last edit and the row before the first one
+    When the app merges by member and ignores "version"
+    And the remote checks the version that a write started from
+    And I open the "Spanish" deck
+    And time passes
+    And the remote is updated with
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 7    |
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 1    |
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 2    |
+    And time passes
+    Then status should have 0 pending
+    And the conflict for "cat.es" should hold
+      | side   | english | translation | seen |
+      | base   | cat     | gato        | 0    |
+      | edited | cat     | gato        | 2    |
+      | remote | cat     | gato        | 7    |
+
+  Scenario: the edit after a refused one is sent in its turn
+    When the app merges by member and ignores "version"
+    And the remote checks the version that a write started from
+    And I open the "Spanish" deck
+    And time passes
+    And the remote rejects "cat.es" with "no"
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 1    |
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 2    |
+    And the remote stops rejecting "cat.es"
+    And time passes
+    Then status should have 0 rejected
+    And the remote push should have been attempted 2 times
+    And the push of "cat.es" should start from
+      | id     | seen |
+      | cat.es | 0    |
+    When time passes
+    Then status should have 0 pending
+    And remote should have
+      | id     | seen |
+      | cat.es | 2    |
+
+  Scenario: the edit after a refused one is refused too
+    When the app merges by member and ignores "version"
+    And the remote checks the version that a write started from
+    And I open the "Spanish" deck
+    And time passes
+    And the remote rejects "cat.es" with "no"
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 1    |
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 2    |
+    And time passes
+    And time passes
+    Then status should have 0 pending
+    And status should have rejection
+      | kind          | id     | base | edited | message |
+      | update failed | cat.es | 0    | 2      | no      |
+    And the screen should show "cat.es cat gato 0"
+
+  Scenario: the edit after a failed push is sent in its turn
+    When the app merges by member and ignores "version"
+    And the remote checks the version that a write started from
+    And I open the "Spanish" deck
+    And time passes
+    And the remote fails the batch with "quota" after "cat.es"
+    And the remote rejects "cat.es" with "no"
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 1    |
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 2    |
+    And the remote stops rejecting "cat.es"
+    And time passes
+    Then the remote push should have been attempted 2 times
+    And status should have 0 rejected
+
+  Scenario: after an outage the writes of a card go one after the other
+    When the app merges by member and ignores "version"
+    And the remote checks the version that a write started from
+    And I open the "Spanish" deck
+    And time passes
+    And the remote push is unavailable
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 1    |
+    And the remote push recovers
+    And tick is called
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 2    |
+    And I restart the app
+    And I open the "Spanish" deck
+    Then status should have 1 pending
+    And the push of "cat.es" should start from
+      | id     | seen |
+      | cat.es | 0    |
+    When time passes
+    And tick is called
+    And time passes
+    And tick is called
+    And time passes
+    Then status should have 0 pending
+    And status should have 0 rejected
+    And remote should have
+      | id     | seen |
+      | cat.es | 2    |
+
+  # `retry` is an answer: the row is free again. Nothing goes at once, or a remote
+  # that always answers so would be asked without end.
+
+  Scenario: after a retry the last edit goes at the next heartbeat
+    When the app merges by member and ignores "version"
+    And the remote checks the version that a write started from
+    And I open the "Spanish" deck
+    And time passes
+    And the remote is transient from "cat.es"
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 1    |
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 2    |
+    And time passes
+    Then the remote push should have been attempted 1 time
+    And status should have 1 pending
+    When tick is called
+    And time passes
+    Then the remote push should have been attempted 2 times
+    When the remote is transient from "no card"
+    And tick is called
+    Then the push of "cat.es" should start from
+      | id     | seen |
+      | cat.es | 0    |
+    When time passes
+    Then status should have 0 pending
+    And status should have 0 rejected
+    And the remote push should have been attempted 3 times
+    And remote should have
+      | id     | seen | version |
+      | cat.es | 2    | 2       |
+
+  Scenario: an edit after a retry takes the place of the one that came back
+    When the app merges by member and ignores "version"
+    And the remote checks the version that a write started from
+    And I open the "Spanish" deck
+    And time passes
+    And the remote is transient from "cat.es"
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 1    |
+    And time passes
+    And the remote is transient from "no card"
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 2    |
+    Then the remote push should have been attempted 2 times
+    And the push of "cat.es" should start from
+      | id     | seen |
+      | cat.es | 0    |
+    When time passes
+    Then status should have 0 pending
+    And remote should have
+      | id     | seen | version |
+      | cat.es | 2    | 2       |
+
+  Scenario: a remove that waited goes alone after a retry
+    When the app merges by member and ignores "version"
+    And the remote checks the version that a write started from
+    And I open the "Spanish" deck
+    And time passes
+    And the remote is transient from "cat.es"
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 1    |
+    And I remove "cat.es"
+    And time passes
+    Then the remote push should have been attempted 1 time
+    When the remote is transient from "no card"
+    And tick is called
+    Then the push of "cat.es" should start from
+      | id     | seen |
+      | cat.es | 0    |
+    When time passes
+    Then status should have 0 pending
+    And remote should not have "cat.es"
+    And the remote push should have been attempted 2 times
+
+  # The remote can have saved a write that it did not answer.
+
+  Scenario: a new card removed after a retry is removed on the remote too
+    When the app merges by member and ignores "version"
+    And the remote checks the version that a write started from
+    And I open the "Spanish" deck
+    And time passes
+    And the remote is transient from "rain.es"
+    And I upsert
+      | id      | deck    | english | translation | seen |
+      | rain.es | spanish | rain    | lluvia      | 0    |
+    And time passes
+    And the remote is updated with
+      | id      | deck    | english | translation | seen |
+      | rain.es | spanish | rain    | lluvia      | 0    |
+    And the remote is transient from "no card"
+    And I remove "rain.es"
+    And time passes
+    And tick is called
+    And time passes
+    Then status should have 0 pending
+    And remote should not have "rain.es"
+
+  Scenario: the write of another card does not wait
+    When the app merges by member and ignores "version"
+    And the remote checks the version that a write started from
+    And I open the "Spanish" deck
+    And time passes
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 1    |
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 2    |
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | dog.es | spanish | dog     | perro       | 5    |
+    Then the remote push should have been attempted 2 times
+    When time passes
+    And time passes
+    Then status should have 0 pending
+    And remote should have
+      | id     | seen |
+      | cat.es | 2    |
+      | dog.es | 5    |
+
+  Scenario: a new card removed while its write is out leaves the remote
+    When the app merges by member and ignores "version"
+    And the remote checks the version that a write started from
+    And I open the "Spanish" deck
+    And time passes
+    And I upsert
+      | id      | deck    | english | translation | seen |
+      | rain.es | spanish | rain    | lluvia      | 0    |
+    And I remove "rain.es"
+    Then the remote push should have been attempted 1 time
+    And the screen should show "cat.es cat gato 0"
+    When time passes
+    Then the push of "rain.es" should start from
+      | id      | seen |
+      | rain.es | 0    |
+    When time passes
+    Then status should have 0 pending
+    And remote should not have "rain.es"
+
+  Scenario: a refused new card that was removed has nothing to send
+    When the app merges by member and ignores "version"
+    And the remote checks the version that a write started from
+    And I open the "Spanish" deck
+    And time passes
+    And the remote rejects "rain.es" with "no"
+    And I upsert
+      | id      | deck    | english | translation | seen |
+      | rain.es | spanish | rain    | lluvia      | 0    |
+    And I remove "rain.es"
+    And time passes
+    Then status should have 0 pending
+    And status should have 0 rejected
+    And the remote push should have been attempted 1 time
+
+  # Storage answers with what it had when it was asked.
+
+  Scenario: a refused new card does not come back from a read asked before
+    When the remote rejects "rain.es" with "no"
+    And I upsert
+      | id      | deck    | english | translation | seen |
+      | rain.es | spanish | rain    | lluvia      | 0    |
+      | dog.es  | spanish | dog     | perro       | 1    |
+    And I go "offline"
+    And the reads of local storage are held
+    And I open the "Spanish" deck
+    And the next 1 reads of local storage answer
+    And time passes
+    And the reads of local storage answer
+    Then the screen should show "dog.es dog perro 1"
+    And the screen should not show "rain.es rain lluvia 0"
+
+  Scenario: a card written again while its remove is out comes back as a new one
+    When the app merges by member and ignores "version"
+    And the remote checks the version that a write started from
+    And I open the "Spanish" deck
+    And time passes
+    And I remove "cat.es"
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 4    |
+    And the subscription removes "cat.es"
+    Then the screen should show "cat.es cat gato 4"
+    And status should have 0 rejected
+    When time passes
+    Then the push of "cat.es" should have no base
+    When time passes
+    Then status should have 0 pending
+    And remote should have
+      | id     | seen |
+      | cat.es | 4    |
+
+  Scenario: a refresh while a write waits keeps both edits
+    When the app merges by member and ignores "version"
+    And the remote checks the version that a write started from
+    And I open the "Spanish" deck
+    And time passes
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 1    |
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | el gato     | 1    |
+    And the subscription changes
+      | id     | deck    | english | translation | seen | version |
+      | cat.es | spanish | Cat     | gato        | 0    | 1       |
+    Then the screen should show "cat.es Cat el gato 1"
+    And status should have 0 rejected
+
+  Scenario: a clear forgets the write that waits
+    When the app merges by member and ignores "version"
+    And the remote checks the version that a write started from
+    And I open the "Spanish" deck
+    And time passes
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 1    |
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 2    |
+    And I clear the store
+    And time passes
+    And time passes
+    Then status should have 0 pending
+    And the remote push should have been attempted 1 time
+    And remote should have
+      | id     | seen |
+      | cat.es | 1    |
+
   # Member by member. Without a `merge` of its own, an app gets this one: a
   # member the person did not edit takes the remote value, and an edit stands
   # while the remote did not change the same member.
@@ -985,6 +1408,98 @@ Feature: Language training app
       | dog.es  | dog     | perro       | 1    |
       | rain.es | rain    | lluvia      | 1    |
 
+  # The error of a view reaches the code that made the change, at its end: the
+  # write is in the outbox, and the answer is complete.
+
+  Scenario: a view that throws does not lose a write
+    When I open the "Spanish" deck
+    And time passes
+    And a view of the "Spanish" deck throws when I upsert
+      | id      | deck    | english | translation | seen |
+      | rain.es | spanish | rain    | lluvia      | 0    |
+    Then status should have 1 pending
+    When a view of the "Spanish" deck throws when I remove "cat.es"
+    Then status should have 2 pending
+    When time passes
+    Then status should have 0 pending
+    And remote should not have "cat.es"
+    And remote should have
+      | id      | english | translation | seen |
+      | rain.es | rain    | lluvia      | 0    |
+
+  Scenario: a view that throws does not stop the writes after it
+    When the app describes its backend by outcomes
+    And I open the "Spanish" deck
+    And time passes
+    And I go "offline"
+    And I upsert
+      | id      | deck    | english | translation | seen |
+      | cat.es  | spanish | cat     | gato        | 1    |
+      | dog.es  | spanish | dog     | perro       | 1    |
+      | rain.es | spanish | rain    | lluvia      | 1    |
+    And I go "online"
+    And a view of the "Spanish" deck throws when the remote answers
+    And time passes
+    And time passes
+    Then status should have 0 pending
+    And remote should have
+      | id      | english | translation | seen |
+      | cat.es  | cat     | gato        | 1    |
+      | dog.es  | dog     | perro       | 1    |
+      | rain.es | rain    | lluvia      | 1    |
+
+  Scenario: a view that throws does not block a write in conflict
+    When I open the "Spanish" deck
+    And time passes
+    And the remote conflicts "cat.es" with
+      | id     | deck    | english | translation | seen | version |
+      | cat.es | spanish | Cat     | gato        | 0    | 7       |
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 1    |
+    And a view of the "Spanish" deck throws when the remote answers
+    And 35 seconds pass
+    And tick is called
+    And time passes
+    Then status should have 0 pending
+    And remote should have
+      | id     | english | translation | seen |
+      | cat.es | Cat     | gato        | 1    |
+
+  Scenario: a view that throws does not stop a message of the subscription
+    When I open the "Spanish" deck
+    And time passes
+    And a view of the "Spanish" deck throws when the subscription changes
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 1    |
+      | dog.es | spanish | dog     | perro       | 1    |
+    Then I should see "fresh" loaded with data
+      | id     | english | translation | seen |
+      | cat.es | cat     | gato        | 1    |
+      | dog.es | dog     | perro       | 1    |
+
+  Scenario: a view that throws does not stop a clear
+    When I open the "Spanish" deck
+    And time passes
+    And I go "offline"
+    And a view of the "Spanish" deck throws when I clear the store
+    Then local storage should be empty
+    And the clear should be over
+    When I upsert
+      | id      | deck    | english | translation | seen |
+      | rain.es | spanish | rain    | lluvia      | 0    |
+    And I restart the app
+    Then status should have 1 pending
+
+  Scenario: a refresh runs a view of the deck once
+    When I open the "Spanish" deck
+    And time passes
+    And 35 seconds pass
+    And tick is called
+    And I count the runs of a view of the "Spanish" deck
+    And time passes
+    Then the view should have run 2 times
+
   Scenario: pending writes survive a restart
     When I open the "Spanish" deck
     And time passes
@@ -1180,6 +1695,210 @@ Feature: Language training app
       | cat.es |      | cat     | gato        | 4    |
     And time passes
     Then the rejection for "cat.es" should be "invalid"
+
+  # A remove that waits meets a newer card. The remove stands, so the card stays
+  # off the screen. If the remote refuses, the card comes back as the remote has
+  # it. The rejection keeps the card that the person removed.
+
+  Scenario: a remove that waits after a conflict does not show its card
+    When I open the "Spanish" deck
+    And time passes
+    And the remote conflicts "cat.es" with
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | el gato     | 5    |
+    And I remove "cat.es"
+    And time passes
+    Then status should have 1 pending
+    And I should see "fresh" loaded with data
+      | id     | english | translation | seen |
+      | dog.es | dog     | perro       | 0    |
+
+  Scenario: a remove refused after a conflict brings back the card of the remote
+    When I open the "Spanish" deck
+    And time passes
+    And the remote conflicts "cat.es" with
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | el gato     | 5    |
+    And I remove "cat.es"
+    And time passes
+    And the remote rejects "cat.es" with "forbidden"
+    And tick is called
+    And time passes
+    Then the screen should show "cat.es cat el gato 5"
+    And status should have rejection
+      | kind          | id     | base | edited | message   |
+      | remove failed | cat.es | 0    |        | forbidden |
+
+  Scenario: a remove refused after a refresh brings back the card of the remote
+    When I open the "Spanish" deck
+    And time passes
+    And the remote push is unavailable
+    And I remove "cat.es"
+    And the remote is updated with
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | el gato     | 5    |
+    And 35 seconds pass
+    And tick is called
+    And time passes
+    Then I should see "fresh" loaded with data
+      | id     | english | translation | seen |
+      | dog.es | dog     | perro       | 0    |
+    When the remote rejects "cat.es" with "forbidden"
+    And the remote push recovers
+    And tick is called
+    And time passes
+    Then the screen should show "cat.es cat el gato 5"
+    And status should have rejection
+      | kind          | id     | base | edited | message   |
+      | remove failed | cat.es | 0    |        | forbidden |
+
+  # The reads fail, so only the stored write knows the card of the remote.
+
+  Scenario: a remove refused after a restart brings back the card of the remote
+    When I open the "Spanish" deck
+    And time passes
+    And the remote conflicts "cat.es" with
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | el gato     | 5    |
+    And I remove "cat.es"
+    And time passes
+    And I go "offline"
+    And I close the deck
+    And I restart the app
+    And I open the "Spanish" deck
+    And the remote is failing with "boom"
+    And the remote rejects "cat.es" with "forbidden"
+    And I go "online"
+    And time passes
+    Then the screen should show "cat.es cat el gato 5"
+    And status should have rejection
+      | kind          | id     | base | edited | message   |
+      | remove failed | cat.es | 0    |        | forbidden |
+
+  # Paul edits a card while Alice removes it. Alice takes her remove back, with
+  # the card as she had it. She changed nothing, so the edit of Paul stays.
+
+  Scenario: a remove taken back keeps what another person changed meanwhile
+    Given the app merges by member and ignores "version"
+    When I open the "Spanish" deck
+    And time passes
+    And I go "offline"
+    And I remove "cat.es"
+    And the remote is updated with
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | el gato     | 0    |
+    And the subscription changes
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | el gato     | 0    |
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 0    |
+    And the subscription changes
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | el gato     | 0    |
+    Then the screen should show "cat.es cat el gato 0"
+    When I go "online"
+    And time passes
+    Then status should have 0 pending
+    And remote should have
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | el gato     | 0    |
+
+  # Each operation says which card it started from, so a remote can compare the
+  # version and see what the person changed. A new card started from nothing.
+
+  Scenario: a push says what each write started from
+    When I open the "Spanish" deck
+    And time passes
+    And I upsert
+      | id      | deck    | english | translation | seen |
+      | rain.es | spanish | rain    | lluvia      | 0    |
+      | cat.es  | spanish | cat     | el gato     | 0    |
+    And I remove "dog.es"
+    Then the push of "rain.es" should have no base
+    And the push of "cat.es" should start from
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 0    |
+    And the push of "dog.es" should start from
+      | id     | deck    | english | translation | seen |
+      | dog.es | spanish | dog     | perro       | 0    |
+
+  Scenario: a write that waits starts from the card that the remote said last
+    When the app gives no merge
+    And I open the "Spanish" deck
+    And time passes
+    And I go "offline"
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | el gato     | 0    |
+    And I remove "dog.es"
+    And the subscription changes
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 4    |
+      | dog.es | spanish | dog     | perro       | 5    |
+    And I go "online"
+    Then the push of "cat.es" should start from
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 4    |
+    And the push of "dog.es" should start from
+      | id     | deck    | english | translation | seen |
+      | dog.es | spanish | dog     | perro       | 5    |
+
+  Scenario: a write sent after a restart says what it started from
+    When I open the "Spanish" deck
+    And time passes
+    And I go "offline"
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | el gato     | 0    |
+    And I remove "dog.es"
+    And I restart the app
+    And I go "online"
+    Then the push of "cat.es" should start from
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 0    |
+    And the push of "dog.es" should start from
+      | id     | deck    | english | translation | seen |
+      | dog.es | spanish | dog     | perro       | 0    |
+
+  # The remote has a newer card. It says so one time, and the next push starts
+  # from that card.
+
+  Scenario: a remote that checks versions takes a remove after one conflict
+    When the app gives no merge
+    And the remote checks the version that a write started from
+    And I open the "Spanish" deck
+    And time passes
+    And the remote is updated with
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | el gato     | 5    |
+    And I remove "cat.es"
+    And time passes
+    Then status should have 1 pending
+    When tick is called
+    And time passes
+    Then status should have 0 pending
+    And status should have 0 rejected
+    And remote should not have "cat.es"
+    And the remote push should have been attempted 2 times
+
+  # `push` gets copies. What a remote writes into them stays with it.
+
+  Scenario: a remote cannot change the store through the base of a push
+    When I open the "Spanish" deck
+    And time passes
+    And the remote writes into the base of a push
+    And the remote rejects "cat.es" with "forbidden"
+    And the remote rejects "dog.es" with "forbidden"
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | el gato     | 0    |
+    And I remove "dog.es"
+    And time passes
+    Then I should see "fresh" loaded with data
+      | id     | english | translation | seen |
+      | cat.es | cat     | gato        | 0    |
+      | dog.es | dog     | perro       | 0    |
 
   # A rejection is what was refused. The card moves on; the record does not.
 
@@ -1689,3 +2408,591 @@ Feature: Language training app
       | cat.es | cat     | gato        | 0    |
       | dog.es | dog     | perro       | 0    |
     And the source teardown should have run 1 time
+
+  # A write that waits stands over each answer of local storage, as it does over
+  # an answer of the remote. The record of a deck that nobody has open does not
+  # know the write, and storage can hold the row of before it.
+
+  Scenario: a new card shows in a deck stored before it
+    When deck "Spanish" is in local db
+    And I go "offline"
+    And I upsert
+      | id      | deck    | english | translation | seen |
+      | rain.es | spanish | rain    | lluvia      | 0    |
+    And I open the "Spanish" deck
+    Then I should see "local" loaded with data
+      | id      | english | translation | seen |
+      | cat.es  | cat     | gato        | 0    |
+      | dog.es  | dog     | perro       | 0    |
+      | rain.es | rain    | lluvia      | 0    |
+    And local query "Spanish" should have ids
+      | id      |
+      | cat.es  |
+      | dog.es  |
+      | rain.es |
+
+  Scenario: a card that was moved does not show in the deck it left
+    When deck "Spanish" is in local db
+    And I go "offline"
+    And I upsert
+      | id     | deck   | english | translation | seen |
+      | cat.es | french | cat     | gato        | 0    |
+    And I open the "Spanish" deck
+    Then I should see "local" loaded with data
+      | id     | english | translation | seen |
+      | dog.es | dog     | perro       | 0    |
+
+  Scenario: an edit stands over the rows that a scan finds
+    When deck "Spanish" is in local db
+    And I go "offline"
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 3    |
+    And I restart the app
+    And the query registry is empty
+    And another tab stores
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 0    |
+    And I open the "Spanish" deck
+    Then I should see "partial" loaded with data
+      | id     | english | translation | seen |
+      | dog.es | dog     | perro       | 0    |
+      | cat.es | cat     | gato        | 3    |
+
+  Scenario: an edit stands over the answer of the index of the app
+    When deck "Spanish" is in local db
+    And the local store has an index
+    And I go "offline"
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 3    |
+    And I restart the app
+    And the query registry is empty
+    And another tab stores
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 0    |
+    And I open the "Spanish" deck
+    Then I should see "local" loaded with data
+      | id     | english | translation | seen |
+      | dog.es | dog     | perro       | 0    |
+      | cat.es | cat     | gato        | 3    |
+
+  Scenario: an edit stands over a partial answer of the index of the app
+    When deck "Spanish" is in local db
+    And the local store has an index that certifies nothing
+    And I go "offline"
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 3    |
+    And I restart the app
+    And the query registry is empty
+    And another tab stores
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 0    |
+    And I open the "Spanish" deck
+    Then I should see "partial" loaded with data
+      | id     | english | translation | seen |
+      | dog.es | dog     | perro       | 0    |
+      | cat.es | cat     | gato        | 3    |
+
+  # Clear, for a person who signs out. Nothing that the store held before its
+  # end comes back: not from storage, not from memory, and not from an answer
+  # that was on its way.
+
+  Scenario: clear deletes everything
+    When I open the "Spanish" deck
+    And time passes
+    And the remote rejects "dog.es" with "forbidden"
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | dog.es | spanish | dog     | perro       | 3    |
+    And time passes
+    And I go "offline"
+    And I upsert
+      | id      | deck    | english | translation | seen |
+      | rain.es | spanish | rain    | lluvia      | 0    |
+    And I clear the store
+    Then the clear should be over
+    And local storage should be empty
+    And status should have 0 pending
+    And status should have 0 rejected
+    When I go "online"
+    And time passes
+    Then remote should not have "rain.es"
+
+  # A claim only goes down with time. Clear is the exception: it takes the
+  # answers back, so a view that is still open asks again.
+
+  Scenario: clear takes back what the screen shows
+    When I open the "Spanish" deck
+    And time passes
+    And I go "offline"
+    And I clear the store
+    Then I should see no data because offline
+    When I go "online"
+    And time passes
+    Then I should see "fresh" loaded with data
+      | id     | english | translation | seen |
+      | cat.es | cat     | gato        | 0    |
+      | dog.es | dog     | perro       | 0    |
+
+  Scenario: clear closes a live source
+    When the remote supports live queries
+    And I open the "Spanish" deck
+    And time passes
+    And I close the deck
+    And I clear the store
+    Then the source teardown should have run 1 time
+    And query "Spanish" should be dropped from memory
+    When the live source delivers
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 1    |
+    Then local storage should be empty
+
+  # The card that the screen had is gone, so it is no base for a new write.
+
+  Scenario: a write after a clear knows nothing of the card before it
+    When I open the "Spanish" deck
+    And time passes
+    And I close the deck
+    And I clear the store
+    And the remote rejects "cat.es" with "forbidden"
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 3    |
+    And time passes
+    Then status should have rejection
+      | kind          | id     | base | edited | message   |
+      | create failed | cat.es |      | 3      | forbidden |
+
+  # A record of a fresh answer is not replaced by a weaker one. After a clear
+  # there is no record, so the next answer is the strongest.
+
+  Scenario: the first answer after a clear is recorded
+    When the local store has an index
+    And I restart the app
+    And I open the "Spanish" deck
+    And time passes
+    And I close the deck
+    And I clear the store
+    And I go "offline"
+    And another tab stores
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 0    |
+    And I open the "Spanish" deck
+    Then local query "Spanish" should have ids
+      | id     |
+      | cat.es |
+
+  Scenario: an answer asked before a clear does not bring cards back
+    When I open the "Spanish" deck
+    And I close the deck
+    And I clear the store
+    And time passes
+    Then local storage should be empty
+
+  Scenario: a stored answer read before a clear does not come back
+    When deck "Spanish" is in local db
+    And I go "offline"
+    And the reads of local storage are held
+    And I clear the store
+    And I open the "Spanish" deck
+    And the reads of local storage answer
+    Then I should see no data because offline
+    And local storage should be empty
+
+  Scenario: a late answer of the index of the app does not come back
+    When deck "Spanish" is in local db
+    And the local store has an index
+    And I restart the app
+    And the query registry is empty
+    And I go "offline"
+    And the answers of the index are held
+    And I open the "Spanish" deck
+    And I close the deck
+    And I clear the store
+    And the index answers
+    Then local storage should be empty
+
+  Scenario: the answer to a write does not bring a card back after a clear
+    When I open the "Spanish" deck
+    And time passes
+    And the remote rejects "dog.es" with "forbidden"
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 3    |
+      | dog.es | spanish | dog     | perro       | 3    |
+    And I close the deck
+    And I clear the store
+    And time passes
+    Then local storage should be empty
+    And status should have 0 pending
+    And status should have 0 rejected
+
+  # An outcome store sends one write at a time. The next one would go with the
+  # session of the next person.
+
+  Scenario: clear stops a batch between two writes
+    When the app describes its backend by outcomes
+    And I go "offline"
+    And I upsert
+      | id      | deck    | english | translation | seen |
+      | rain.es | spanish | rain    | lluvia      | 0    |
+      | snow.es | spanish | snow    | nieve       | 0    |
+    And I go "online"
+    And I clear the store
+    And time passes
+    And time passes
+    Then remote should not have "snow.es"
+
+  # An edit takes the place of a write in the outbox. The batch that carried the
+  # first version is still out, and it stops too.
+
+  Scenario: a batch stays stopped when its write is edited before the clear
+    When the app describes its backend by outcomes
+    And I go "offline"
+    And I upsert
+      | id      | deck    | english | translation | seen |
+      | rain.es | spanish | rain    | lluvia      | 0    |
+      | snow.es | spanish | snow    | nieve       | 0    |
+    And I go "online"
+    And I go "offline"
+    And I upsert
+      | id      | deck    | english | translation | seen |
+      | rain.es | spanish | rain    | lluvia      | 1    |
+      | snow.es | spanish | snow    | nieve       | 1    |
+    And I go "online"
+    And I clear the store
+    And time passes
+    And time passes
+    And time passes
+    Then remote should not have "snow.es"
+
+  Scenario: clear is over when storage is empty
+    When deck "Spanish" is in local db
+    And the reads of local storage are held
+    And I clear the store
+    Then the clear should not be over
+    When the reads of local storage answer
+    Then the clear should be over
+    And local storage should be empty
+
+  Scenario: a write made while the store clears is lost too
+    When deck "Spanish" is in local db
+    And I go "offline"
+    And the reads of local storage are held
+    And I clear the store
+    And I upsert
+      | id      | deck    | english | translation | seen |
+      | rain.es | spanish | rain    | lluvia      | 0    |
+    And the reads of local storage answer
+    Then status should have 0 pending
+    And local storage should be empty
+
+  Scenario: a write made between the ends of two clears is lost too
+    When deck "Spanish" is in local db
+    And I go "offline"
+    And the reads of local storage are held
+    And I clear the store
+    And I clear the store
+    And the next 4 reads of local storage answer
+    And I upsert
+      | id      | deck    | english | translation | seen |
+      | rain.es | spanish | rain    | lluvia      | 0    |
+    And the reads of local storage answer
+    Then status should have 0 pending
+    And local storage should be empty
+
+  Scenario: a purge that started before the end of a clear brings no record back
+    When deck "Spanish" is in local db
+    And I go "offline"
+    And the reads of local storage are held
+    And I clear the store
+    And tick is called
+    And the reads of local storage answer
+    And I open the "Spanish" deck
+    Then I should see no data because offline
+
+  Scenario: a clear at the start of the app sends no stored write
+    When I go "offline"
+    And I upsert
+      | id      | deck    | english | translation | seen |
+      | rain.es | spanish | rain    | lluvia      | 0    |
+    And the reads of local storage are held
+    And I restart the app
+    And I go "online"
+    And I clear the store
+    And the reads of local storage answer
+    Then remote should not have "rain.es"
+    And status should have 0 pending
+
+  # The old cards and writes can come back from storage after a restart, so the
+  # app must hear it.
+
+  Scenario: clear fails when storage keeps its entries
+    When I open the "Spanish" deck
+    And time passes
+    And I close the deck
+    And every transaction aborts
+    And I clear the store
+    Then the clear should have failed
+    When transactions succeed again
+    And I clear the store
+    Then the clear should be over
+    And local storage should be empty
+
+  # The read of storage was asked for while the card was there.
+
+  Scenario: a new card removed while storage is read does not come back
+    When I go "offline"
+    And I upsert
+      | id      | deck    | english | translation | seen |
+      | rain.es | spanish | rain    | lluvia      | 0    |
+    And the reads of local storage are held
+    And I open the "Spanish" deck
+    And the next 1 reads of local storage answer
+    And I remove "rain.es"
+    And the reads of local storage answer
+    Then the screen should not show "rain.es rain lluvia 0"
+
+  # Some writes mean one thing together. The app says so with a transaction, and
+  # no timing is needed for them to go together.
+
+  Scenario: the writes of a transaction go in one push
+    When I upsert in one transaction
+      | id      | deck    | english | translation | seen |
+      | rain.es | spanish | rain    | lluvia      | 0    |
+      | snow.es | spanish | snow    | nieve       | 0    |
+    Then the remote push should have been attempted 1 time
+    And push 1 should have "rain.es, snow.es"
+
+  Scenario: a transaction in a transaction is a part of it
+    When I upsert in a transaction in a transaction
+      | id      | deck    | english | translation | seen |
+      | rain.es | spanish | rain    | lluvia      | 0    |
+      | snow.es | spanish | snow    | nieve       | 0    |
+    Then the remote push should have been attempted 1 time
+    And push 1 should have "rain.es, snow.es"
+
+  Scenario: the views hear a transaction once
+    When I open the "Spanish" deck
+    And time passes
+    And I count the runs of a view of the "Spanish" deck
+    And I upsert in one transaction
+      | id      | deck    | english | translation | seen |
+      | rain.es | spanish | rain    | lluvia      | 0    |
+      | snow.es | spanish | snow    | nieve       | 0    |
+    Then the view should have run 2 times
+    And the screen should show "rain.es rain lluvia 0"
+    And the screen should show "snow.es snow nieve 0"
+
+  Scenario: a read in a transaction sees the writes before it
+    When I open the "Spanish" deck
+    And time passes
+    And I read the "Spanish" deck in a transaction after I upsert
+      | id      | deck    | english | translation | seen |
+      | rain.es | spanish | rain    | lluvia      | 0    |
+    Then that read should have "rain.es"
+
+  Scenario: a deck that a transaction is the first to read has its writes
+    When deck "Spanish" is in local db
+    And I read the "Spanish" deck in a transaction after I upsert
+      | id      | deck    | english | translation | seen |
+      | rain.es | spanish | rain    | lluvia      | 0    |
+    And I open the "Spanish" deck
+    Then the screen should show "rain.es rain lluvia 0"
+    And the screen should show "cat.es cat gato 0"
+
+  # "cat.es" has an older write that the remote did not answer. The store sends
+  # one write at a time for each row, so the whole transaction waits.
+
+  Scenario: a transaction waits for the older write of one of its rows
+    When I open the "Spanish" deck
+    And time passes
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 1    |
+    And I upsert in one transaction
+      | id      | deck    | english | translation | seen |
+      | cat.es  | spanish | cat     | gato        | 2    |
+      | rain.es | spanish | rain    | lluvia      | 0    |
+    Then the remote push should have been attempted 1 time
+    And status should have 2 pending
+    When time passes
+    Then push 2 should have "cat.es, rain.es"
+    And the remote push should have been attempted 2 times
+
+  Scenario: a write after a transaction that waits does not go before it
+    When I open the "Spanish" deck
+    And time passes
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 1    |
+    And I upsert in one transaction
+      | id      | deck    | english | translation | seen |
+      | cat.es  | spanish | cat     | gato        | 2    |
+      | rain.es | spanish | rain    | lluvia      | 0    |
+    And I upsert
+      | id      | deck    | english | translation | seen |
+      | snow.es | spanish | snow    | nieve       | 0    |
+    Then the remote push should have been attempted 1 time
+    When time passes
+    Then push 2 should have "cat.es, rain.es, snow.es"
+
+  # The second one waits for the first. Its card "dog.es" was written before, so it
+  # stands before the first in the outbox.
+
+  Scenario: a transaction that waits behind another one is not split
+    When I open the "Spanish" deck
+    And time passes
+    And I go "offline"
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | dog.es | spanish | dog     | perro       | 1    |
+    And I go "online"
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 1    |
+    And I upsert in one transaction
+      | id      | deck    | english | translation | seen |
+      | rain.es | spanish | rain    | lluvia      | 0    |
+      | cat.es  | spanish | cat     | gato        | 2    |
+    And I upsert in one transaction
+      | id      | deck    | english | translation | seen |
+      | snow.es | spanish | snow    | nieve       | 0    |
+      | dog.es  | spanish | dog     | perro       | 2    |
+    Then the remote push should have been attempted 2 times
+    When time passes
+    And time passes
+    Then push 3 should have "dog.es, cat.es, rain.es, snow.es"
+
+  Scenario: two transactions that share a row go together
+    When I open the "Spanish" deck
+    And time passes
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 1    |
+    And I upsert in one transaction
+      | id      | deck    | english | translation | seen |
+      | cat.es  | spanish | cat     | gato        | 2    |
+      | rain.es | spanish | rain    | lluvia      | 0    |
+    And I upsert in one transaction
+      | id      | deck    | english | translation | seen |
+      | rain.es | spanish | rain    | lluvia      | 1    |
+      | snow.es | spanish | snow    | nieve       | 0    |
+    Then the remote push should have been attempted 1 time
+    When time passes
+    Then push 2 should have "cat.es, rain.es, snow.es"
+
+  Scenario: a restart does not split a transaction
+    When I open the "Spanish" deck
+    And time passes
+    And I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 1    |
+    And I upsert in one transaction
+      | id      | deck    | english | translation | seen |
+      | cat.es  | spanish | cat     | gato        | 2    |
+      | rain.es | spanish | rain    | lluvia      | 0    |
+    And I restart the app
+    Then push 2 should have "cat.es"
+    When time passes
+    And time passes
+    Then push 3 should have "cat.es, rain.es"
+
+  Scenario: a refused write does not take back the others of its transaction
+    When the remote rejects "rain.es" with "no rain"
+    And I upsert in one transaction
+      | id      | deck    | english | translation | seen |
+      | rain.es | spanish | rain    | lluvia      | 0    |
+      | snow.es | spanish | snow    | nieve       | 0    |
+    And time passes
+    Then remote should have
+      | id      | english | translation | seen |
+      | snow.es | snow    | nieve       | 0    |
+    And remote should not have "rain.es"
+    And status should have 1 rejected
+
+  Scenario: a transaction that throws changes nothing
+    When I open the "Spanish" deck
+    And time passes
+    And a transaction throws after I upsert
+      | id      | deck    | english | translation | seen |
+      | cat.es  | spanish | cat     | gato        | 1    |
+      | rain.es | spanish | rain    | lluvia      | 0    |
+    Then the screen should show "cat.es cat gato 0"
+    And the screen should not show "rain.es rain lluvia 0"
+    And status should have 0 pending
+    And the remote push should have been attempted 0 times
+    When I go "offline"
+    And I restart the app
+    And I open the "Spanish" deck
+    Then the screen should show "cat.es cat gato 0"
+    And the screen should not show "rain.es rain lluvia 0"
+    And status should have 0 pending
+
+  # The remote moved "cat.es" after the first list. The second list does not have it,
+  # but memory still has the old card.
+
+  Scenario: a failed transaction adds no card to a list
+    When I open the "Spanish" deck
+    And time passes
+    And the remote is updated with
+      | id     | deck   | english | translation | seen |
+      | cat.es | french | cat     | gato        | 0    |
+    And I close the deck
+    And I open the "Spanish" deck filtered by seen "0"
+    And time passes
+    And a transaction throws after I upsert
+      | id     | deck    | english | translation | seen |
+      | cat.es | spanish | cat     | gato        | 1    |
+    Then the screen should not show "cat.es cat gato 0"
+    And the screen should not show "cat.es cat gato 1"
+
+  Scenario: a card that a failed transaction removed is there again
+    When I open the "Spanish" deck
+    And time passes
+    And a transaction throws after I remove "cat.es"
+    Then the screen should show "cat.es cat gato 0"
+    When I go "offline"
+    And I restart the app
+    And I open the "Spanish" deck
+    Then the screen should show "cat.es cat gato 0"
+
+  # The device has the card in storage, not in memory.
+
+  Scenario: a failed transaction keeps a stored card that it never read
+    When deck "Spanish" is in local db
+    And I go "offline"
+    And a transaction throws after I remove "cat.es"
+    And I open the "Spanish" deck
+    Then the screen should show "cat.es cat gato 0"
+
+  Scenario: a failed transaction keeps the edit that waited before it
+    When I go "offline"
+    And I upsert
+      | id      | deck    | english | translation | seen |
+      | rain.es | spanish | rain    | lluvia      | 0    |
+    And a transaction throws after I upsert
+      | id      | deck    | english | translation | seen |
+      | rain.es | spanish | rain    | lluvia      | 1    |
+      | snow.es | spanish | snow    | nieve       | 0    |
+    Then status should have 1 pending
+    When I go "online"
+    And time passes
+    Then remote should have
+      | id      | english | translation | seen |
+      | rain.es | rain    | lluvia      | 0    |
+    And remote should not have "snow.es"
+
+  Scenario: a failed transaction keeps the rejection that it tried again
+    When the remote rejects "rain.es" with "no rain"
+    And I upsert
+      | id      | deck    | english | translation | seen |
+      | rain.es | spanish | rain    | lluvia      | 0    |
+    And time passes
+    And a transaction throws after I retry the rejection for "rain.es"
+    Then status should have 1 rejected
+    And status should have 0 pending
+    When I restart the app
+    Then status should have 1 rejected

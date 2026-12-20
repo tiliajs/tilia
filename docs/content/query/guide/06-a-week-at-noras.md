@@ -2,7 +2,7 @@
 title: A week at Nora's
 slug: a-week-at-noras
 sort: 6
-refs: [store-make, indexeddb-make, indexeddb-config-type, expiry-type, store-expiry-type, tick, status]
+refs: [store-make, indexeddb-make, indexeddb-config-type, expiry-type, store-expiry-type, scopes, tick, status]
 chapter: "06"
 ---
 
@@ -78,6 +78,40 @@ needs it.
 The one guarantee that matters more than the cleanup mechanism is this: **pending writes are roots**. An edit that has not reached the server cannot be purged, no matter how old the queries around it grow. Retention may tidy the device's memory of server data; it has no authority over promises not yet kept.
 
 All three clocks advance through the same `cards.tick()` the app was already calling. There are no daemons and no timers of the engine's own — the application's heartbeat maintains the week.
+
+### A deck kept whole
+
+The phone remembers the answers to the questions it was asked. On Wednesday Alice wants only the cards she failed, and the phone was never asked that. On its own, it could show the failed cards it happens to hold, and say `partial`.
+
+But the evening before the trip, Alice turned on *Keep on this phone* for the Spanish deck. The phone downloaded every card of it, and now answers any question about that deck:
+
+```typescript
+// For Store.make: the deck a question is about, and how a deck arrives.
+const scopes = { scope: (query: DeckQuery) => query.deck, follow };
+
+// The evening before: "Keep on this phone".
+store.scopes?.keep("spanish");
+
+// At Nora's: the cards she failed, asked for the first time.
+cards.array({ deck: "spanish", interval: 1 });
+// → { state: "loaded", data: [madrugar, echarDeMenos], claim: "local" }
+```
+
+```rescript
+// For Store.make: the deck a question is about, and how a deck arrives.
+let scopes = {Store.scope: query => Some(query.deck), follow}
+
+// The evening before: "Keep on this phone".
+store.scopes->Option.forEach(scopes => scopes.keep("spanish"))
+
+// At Nora's: the cards she failed, asked for the first time.
+cards.array({deck: "spanish", interval: 1})
+// → Loaded({data: [madrugar, echarDeMenos], claim: Local})
+```
+
+`follow` is a translation around the backend, like `find`. It sends the whole deck once, then only what changed; its shape belongs in the [ScopeConfig reference](api.html#scope-config-type). The purge leaves a kept deck alone, however long it stays closed.
+
+Only an app [built as a PWA](api.html#vite-plugin) can keep a deck. Elsewhere `store.scopes` is absent, and the app shows no switch.
 
 ::: story
 In the evenings at Nora's kitchen table, with the phone propped against the fruit bowl, Alice reviews her cards. She updates the clumsy example sentence on *echar de menos* and adds new cards from dinner conversations: *sobremesa* has no direct English translation, so she writes *time spent talking at the table after a meal*. The counter reads "41 waiting" by Friday, a number she has stopped reading as a warning. It isn't one. It is an inventory of things the app is keeping for her.

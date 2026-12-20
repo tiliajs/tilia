@@ -9,6 +9,12 @@ function $$delete(d, k) {
   Reflect.deleteProperty(d, k);
 }
 
+function clear(d) {
+  Object.keys(d).forEach(k => {
+    Reflect.deleteProperty(d, k);
+  });
+}
+
 function forEach(d, fn) {
   Object.values(d).forEach(fn);
 }
@@ -20,11 +26,37 @@ function forEachWithKey(d, fn) {
 let Dict = {
   make: make,
   $$delete: $$delete,
+  clear: clear,
   forEach: forEach,
   forEachWithKey: forEachWithKey
 };
 
 let Arr = {};
+
+function relist(ids, values, id, matches) {
+  let joining = new Set();
+  let leaving = new Set();
+  values.forEach(value => {
+    let match = matches(value) ? [
+        joining,
+        leaving
+      ] : [
+        leaving,
+        joining
+      ];
+    match[0].add(id(value));
+    match[1].delete(id(value));
+  });
+  let staying = ids.filter(rid => {
+    joining.delete(rid);
+    return !leaving.has(rid);
+  });
+  if (joining.size === 0 && staying.length === ids.length) {
+    return;
+  } else {
+    return staying.concat(Array.from(joining));
+  }
+}
 
 function rank(claim) {
   switch (claim) {
@@ -81,6 +113,7 @@ export {
   Channel,
   Dict,
   Arr,
+  relist,
   rank,
   project,
   sortedStringify,

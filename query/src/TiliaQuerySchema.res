@@ -92,6 +92,34 @@ module Channel = {
   }
 
   /**
+   * Follow channel, handed to the `follow` of a kept scope.
+   *
+   * `whole` sends every row of the scope as of `stamp`: a row not listed left
+   * it. `changes` sends what changed since the stamp before, also what this
+   * device wrote, and the ids that left the scope. The scope is complete when
+   * its first stamp is stored, so the first call without a stamp is `whole`.
+   *
+   * `live` says that the device has all changes up to now, and that each new
+   * one will follow. When nothing changed since the stamp, it is the only call.
+   * `fail` reports a failure to the open queries of the scope and does not close
+   * the follow. `end` closes it: the next heartbeat online follows again. `lost`
+   * says that this device may not read the scope, or that the scope does not
+   * exist: the store drops it. A session that ended is not a lost scope: call
+   * `end`.
+   *
+   * `finally` registers the teardown, run once when the follow closes.
+   */
+  type follow<'a> = {
+    whole: (array<'a>, ~stamp: string) => unit,
+    changes: (array<'a>, ~removed: array<string>, ~stamp: string) => unit,
+    live: unit => unit,
+    fail: string => unit,
+    end: unit => unit,
+    lost: unit => unit,
+    finally: (unit => unit) => unit,
+  }
+
+  /**
    * Write channel, handed to `remote.push` together with a batch of ops.
    *
    * `set`, `removed`, `conflict` and `reject` answer one operation. `retry`
@@ -145,6 +173,7 @@ module Dict = {
   @val external entries: dict<'a> => array<(string, 'a)> = "Object.entries"
   external remove: (dict<'a>, string) => bool = "Reflect.deleteProperty"
   let delete = (d, k) => d->remove(k)->ignore
+  let clear = d => d->keys->Array.forEach(k => d->delete(k))
   let forEach = (d, fn) => d->values->Array.forEach(fn)
   let forEachWithKey = (d, fn) => d->entries->Array.forEach(((k, v)) => fn(v, k))
 }
@@ -152,6 +181,27 @@ module Dict = {
 module Arr = {
   @get_index external at: (array<'a>, int) => nullable<'a> = ""
   @send external reduce: (array<'a>, ('b, 'a) => 'b, 'b) => 'b = "reduce"
+}
+
+/**
+ * An id list after these rows joined or left it, or `None` when it stays the
+ * same. One pass for many rows: a scope can bring thousands at once.
+ */
+let relist = (ids: array<string>, values, id: 'a => string, matches: 'a => bool) => {
+  let joining = Set.make()
+  let leaving = Set.make()
+  values->Array.forEach(value => {
+    let (into, from) = matches(value) ? (joining, leaving) : (leaving, joining)
+    into->Set.add(id(value))
+    from->Set.delete(id(value))->ignore
+  })
+  let staying = ids->Array.filter(rid => {
+    joining->Set.delete(rid)->ignore
+    !(leaving->Set.has(rid))
+  })
+  joining->Set.size === 0 && staying->Array.length === ids->Array.length
+    ? None
+    : Some(staying->Array.concat(joining->Set.toArray))
 }
 
 // === Schema

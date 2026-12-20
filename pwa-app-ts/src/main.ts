@@ -38,6 +38,19 @@ observe(() => {
   find("#status").textContent = `${loaded?.claim ?? "no cards"}, ${store.status.pending} to send`;
 });
 
+// Absent when the store runs in the page: then there is no switch.
+const { scopes } = store;
+if (scopes) {
+  const keep = find<HTMLInputElement>("#keep input");
+  find<HTMLElement>("#keep").hidden = false;
+  keep.onchange = () => (keep.checked ? scopes.keep("cards") : scopes.release("cards"));
+  observe(() => {
+    const claim = scopes.kept.cards;
+    keep.checked = claim !== undefined;
+    find("#keep span").textContent = claim === "partial" ? "Downloading" : "Keep on this device";
+  });
+}
+
 find<HTMLFormElement>("#add").onsubmit = (event) => {
   event.preventDefault();
   const form = event.target as HTMLFormElement;

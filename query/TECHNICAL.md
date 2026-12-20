@@ -66,6 +66,8 @@ The store receives this binding:
 - `removed(ids)` removes rows and their in-memory memberships.
 - `place(value)` applies an optimistic value and keeps it even when no query
   currently lists it.
+- `clear()` closes every find and forgets every query and every row. A view that
+  still reads a query asks it again.
 
 The engine receives this source:
 
@@ -100,7 +102,7 @@ and the shipped store applies the same rule before rewriting its query
 record. A late partial or local read therefore cannot undo a fresh snapshot
 or restore ids that fresh truth removed.
 
-Only `tick()` weakens an answer. When fresh data ages, the engine changes its
+Only `tick()` weakens an answer, and `clear` takes all of them back. When fresh data ages, the engine changes its
 claim from `fresh` to `local` and keeps the data. Typical progressions are:
 
 ```text
@@ -254,8 +256,19 @@ It keeps all durable state in that keyspace under tags:
 - `query` — query registry records
 - `outbox` — ordered optimistic operations
 - `rejection` — one record per id, with the sequence of the write it refused
+- `keep` — one entry per kept scope, `{scope, stamp?}`
+- `in:<scope>` — one entry per row of a kept scope, keyed by the row id
+- `era` — the time of the last `clear`, as text. Each one is later than the last
 
-A `Kv` does not interpret any of them. Omitting `persist` selects
+The IndexedDB keyspace has an entry of its own, under `owner`: the number of the worker
+that has the storage.
+
+A `Kv` does not interpret any of them. It keeps one promise about them: all `set`
+made in one run of code, with no `get` and no `keys` between them, are kept whole
+or not at all, and a read answers what was written before it. The store uses it
+to write rows with their stamp, and to delete everything in one transaction.
+
+ Omitting `persist` selects
 `Store.memory()`, an in-process keyspace using the identical store path.
 `@tilia/query/indexeddb` supplies a durable implementation with one object
 store and compound key `[tag, key]`.
@@ -263,7 +276,8 @@ store and compound key `[tag, key]`.
 Persistence is command-only. Its errors cannot be returned through the query
 or store protocols. The IndexedDB keyspace reports open and transaction
 failures to its own `onError`; reads still answer with nothing and writes are
-dropped.
+dropped. The same happens when the browser closes the database, for example
+because the person deletes the data of the site.
 
 ## Query registry
 
@@ -308,12 +322,62 @@ when remote work remains.
 
 The outbox is ordered by a monotonic sequence. Multiple pending edits to one
 id coalesce into its existing position and retain their original base.
-Entries in flight are excluded from concurrent pushes. On boot, persisted
-entries are parsed, sorted by sequence, reflected in `status.pending`, and
-pushed when online.
+On boot, persisted entries are parsed, sorted by sequence, reflected in
+`status.pending`, and pushed when online.
 
-A remote snapshot receives the pending outbox overlay before display:
-matching upserts replace or join rows, moved rows leave old results, and
+A row has one write out at a time. What the person does to the row meanwhile waits
+in `next` of the same entry, as its last state only: ten quick edits send the first
+and the last. `status.pending` counts the row once, and other rows do not wait. The
+answer about the first write decides how the second one starts:
+
+| Answer | The write that waits |
+|---|---|
+| `set` | merged onto the saved row, with the row that was sent as its base; sent at once |
+| `removed` | a new row, with no base; sent at once |
+| `reject`, `fail` | starts from the base of the first one; sent at once. The refusal is not recorded: this write has the refused edit in it, and gets its own answer |
+| `conflict` | both edits are merged onto the row of the remote, and wait for the heartbeat as one write. If `merge` declines, one conflict has the first base and the last edit |
+| `retry` | takes the place of the first one, and starts from its base; goes at the heartbeat or with the next write. At once, a remote that always answers `retry` would be asked without end |
+
+At `set`, a merge that declines leaves the waiting edit whole: the person cannot be
+in conflict with their own write. A remove that waits on a create goes when the
+create is saved, and is dropped when the create is refused. After a `retry` it goes
+without a base, because the remote can have saved the create and lost the answer. If
+the remote then answers `conflict` with the row, that row becomes the base. After a
+restart nothing is in flight, and the two writes go one after the other.
+
+A push that never answers holds its rows until the app starts again.
+
+### Transactions
+
+`store.transaction(fn)` runs `fn` in a tilia `batch`. Memory changes at each write, so a
+read in `fn` sees what it wrote (this needs tilia 6.0.7). What the writes store waits in
+`sets`, and goes to the keyspace at the end in one run, so it is kept whole or not at
+all. If `fn` throws, `sets` is dropped, and the memory is put back: the outbox, the
+query records, the rejections, the rows and the lists.
+
+The writes of a transaction share a `group` in the outbox. `sendable` decides what goes
+in a push:
+
+- a write that has `next` behind it goes: it is older than the transaction;
+- the other writes go in order, until the first one whose group has a row with a `next`;
+- that one waits, with its group and all that comes after it. A later write can need
+  the rows of the transaction.
+
+So the writes of a transaction are sent together the first time. The group ends there:
+an answer such as `conflict` or `retry` concerns each write alone. A later edit of a row
+that waits joins its group, and two transactions that share such a row become one group.
+
+One case is left: the remote saves a write, its answer is lost, and the app answers
+`retry`. If the person edited the same member again, and the remote checks revisions,
+the second edit conflicts with the first one, which is their own.
+
+A remove that waits keeps its original base, the row that the person removed, and
+beside it the latest row that the remote said. The second is what a refusal shows
+again. The first is what an upsert over the remove starts from: if a person takes
+the remove back, what another person changed meanwhile stays.
+
+Every answer, of the remote and of local storage, receives the pending outbox
+overlay before display: matching upserts replace or join rows, moved rows leave old results, and
 pending removes filter ids out. This prevents optimistic state from
 disappearing while a fetch catches up.
 
@@ -353,8 +417,14 @@ remove. Such a value would match no remove operation and leave it hanging.
 
 ## Channel write protocol
 
-The lower-level `Store.custom` write channel sends an ordered batch and
-allows these replies:
+The lower-level `Store.custom` write channel sends an ordered batch. Each
+operation has the `base` it started from, computed from its change when the batch
+is built: the base of an update, the latest known row of a remove, nothing for a
+create. A remote reads in it the revision that the person edited, and finds the
+changed and cleared members. A row edited in place is its own base. Rows in the
+batch are copies.
+
+The channel allows these replies:
 
 - `set(value)` confirms one upsert by `id(value)`.
 - `removed(id)` confirms one remove.
@@ -379,8 +449,8 @@ which prevents a permanently conflicting backend from spinning.
 An upsert that is equal to what was sent after the merge is recorded as a
 conflict: the same write would get the same answer at each heartbeat. The
 comparison is with the copy given to `push`, because a delivery can rebase the
-write while that push is out. A remove carries only an id, so it stays
-pending.
+write while that push is out. A remove stays pending and off the screen, and goes
+again at each heartbeat with the row of the conflict as its `base`.
 
 ### The default merge
 
@@ -408,8 +478,8 @@ The outbox holds the reactive row, so a view sees what a merge writes.
 
 If merge declines, the operation leaves the outbox, remote truth is placed,
 and a conflict rejection is recorded. `reject` or `fail` also removes the
-operation, but restores its base (or forgets a rejected create) and records a
-failed rejection carrying the message and the kind. `retry` on an
+operation, but restores its base (the latest row of the remote for a remove), or
+forgets a rejected create, and records a failed rejection carrying the message and the kind. `retry` on an
 `"invalid"` rejection keeps it and queues nothing: the same write would fail
 again. A rejection stored before kinds existed is restored as `"refused"`. An unknown-id remove has no local
 change or base to preserve, so refusing it clears the operation without
@@ -454,6 +524,82 @@ sequence of the write it refused. A replacement or a clear rewrites or
 deletes that entry, so only `retry`, `discard` or a new write removes it. Boot
 reads the entries back into `status.rejected` in sequence order.
 
+## Kept scopes
+
+A scope is a part of the data that the app names. `scopes.scope(query)` says which
+one a query asks in, and `scopes.follow` brings the rows of a kept one, then each
+change. The answer of a query in a complete scope is the rows of that scope that
+match it.
+
+Only a store that is alone with its storage can keep a scope: two stores on one
+keyspace could put an old row under a newer stamp. `serve` says so with
+`store._alone`, which reads the kept scopes before anything is answered, sent or
+purged. So `store.scopes` exists in a page of a worker, and nowhere else.
+
+### State
+
+For a row of a kept scope, storage holds only what the remote said. An edit stays
+in the outbox, which stands over each answer. So a refused edit needs no base: the
+store reads the row again.
+
+In memory, per kept scope: the stamp, the ids, and the follow. A scope is complete
+when it has a stamp; there is no second flag. Its claim is `partial` with no stamp,
+`fresh` while the follow is live, and `local` otherwise.
+
+A follow opens at `keep` or at a heartbeat, and only online. It is open until `end`, `lost`, `release`, `drop`, `clear` or `dispose`, or until storage
+loses a batch.
+
+### Jobs
+
+Batches of a follow, answers read from a scope, the purge, `keep`, `release` and
+`drop` run one after the other. In a store with `scopes`, the answers of the remote
+and the deliveries of `receive` wait in the same queue.
+
+A batch, `whole` or `changes`, is written in one run: the rows, their `in:`
+entries, the rows that left, and the stamp last. The store then reads the stamp
+back. If it is not there, storage lost the run: the store takes the older state of
+storage, closes the follow, and does not follow again before the next connection,
+start or `keep`. Full storage therefore does not download a scope at each heartbeat.
+
+If a row of a scope is missing in storage, the stamp is deleted and the scope is
+downloaded again.
+
+### Who speaks for a row
+
+| Who speaks | Screen | Storage |
+| --- | --- | --- |
+| the follow of a scope | placed | written |
+| a fetched answer, `receive.changed` | placed | not written if a kept scope has the row |
+| `receive.removed` | leaves the queries outside its kept scopes | not touched if a kept scope has the row |
+| `removed` of a follow | leaves the queries of the scope, stays in an open query outside that lists it | deleted, unless another kept scope has it or such a query lists it |
+| `drop`, `lost` | leaves every query, unless another kept scope has it | the same |
+
+A request does not speak for a row that a follow or a `drop` spoke about after it
+was sent. The store counts turns for this, so a late answer does not put an old
+row under a newer stamp.
+
+A saved write joins at once the complete scopes of the held queries that match it.
+The follow can bring it later.
+
+When `removed` names a row whose write is out, the answer to that write decides. A
+create or an edit that still waits is a conflict, unless another kept scope has the
+row.
+
+### A false `scope`
+
+When a follow becomes live, the ids that the backend gave to each open query of the
+scope must be in the scope. One that is not is reported through `onError`. After
+that the record of the query is deleted, because the scope answers.
+
+## Clear
+
+`clear` deletes every tag, and writes a new era, in one run of `set`. It then reads
+the era back, and rejects if it is not there. Memory is emptied before and after.
+
+What was asked in the era before finds nothing any more: an answer, a read of
+storage and the rest of a batch of `Store.make` are ignored. A write made while the
+deletes wait for storage is lost too.
+
 ## One store for every tab
 
 `@tilia/query/worker` puts a wire in the engine/store seam. The worker runs
@@ -467,6 +613,8 @@ Worker to page:
 - Every row the store writes through its `binding`, to every page. The engine
   of the page decides whether one of its queries lists it.
 - `status`, the connectivity, and failures.
+- The kept scopes and their claims. Changes that come together make one message.
+- The era, first at each connection, and after each `clear`.
 
 Messages are JSON text: a row is a reactive proxy, which a structured clone
 refuses. What one event causes travels as one message and is applied in one
@@ -475,6 +623,21 @@ batch.
 The worker owns freshness. A page reads a `fresh` answer as `live` and does not
 refresh it. When the worker lowers the claim, the page ends its find, and its
 next heartbeat asks again.
+
+### The number of the messages
+
+`wire` in `TiliaQueryWorker.res` says which messages this version understands. The
+first message of a worker to a page has it, and a page asks nothing before. Workers
+use it in the name of their channel. With another number, both do as in a replaced
+tab: the page gets `replaced`, keeps its rows, and its writes wait in it.
+
+The message `Era` and its `wire` never change: every version reads them. The same
+goes for the name of the channel on which a worker asks another to leave.
+
+Raise it when one side could read a message of the other wrong: a member or a
+message that is removed, renamed or has a new meaning, or a new one that must be
+understood. A new member that the other side can ignore does not need it. Those
+waiting writes are only in the page, and a reload loses them: raise it seldom.
 
 ### Writes
 
@@ -486,13 +649,39 @@ Until then:
 - `status.pending` counts it;
 - it is sent again if the worker stops. Sent twice, it has the same effect.
 
-`Stored` says that the worker took the write, not that the disk has it. A worker
-that stops in the few milliseconds between loses it, as a page that closes does.
+The writes of a transaction travel in one message, with one `Stored` for all. The
+worker makes them in a transaction of its own store.
+
+`Stored` comes after a read of the storage that follows the write, so the disk has it,
+unless the browser aborted the transaction. If another worker took the storage since,
+the write goes to that one instead.
 
 A write carries the row its page showed. If the worker holds a newer one, only
 the members the person changed are taken. If it holds none, because it has just
 started, that row becomes the base, so an edit does not pass for a create. A row
 edited in place has no base, and its value is taken whole.
+
+The row that the page showed can be a write that was refused, when the page had not
+heard of it yet. The new write has the refused one in it, so it starts from the row
+before that one, or from none when the refused write was a new row.
+
+### Acts and the era
+
+`keep`, `release`, `drop` and `clear` are acts. A page sends an act again until the
+worker says that it is stored, and each can be done two times. `clear` has its own
+answer, which says whether storage is empty.
+
+A write, a delivery and an act carry the era that the page knew. The worker ignores
+one of an earlier era, so nothing that a page made before it heard of a `clear`
+reaches the store after it. A page that hears a later era drops its waiting writes
+and forgets every row.
+
+A worker can start with an earlier era than its pages know, when storage did not keep
+the last one. The pages then keep their writes, which came after that `clear`. A
+`clear` asked in the later era is done: the one before it deleted nothing here.
+
+The worker closes the finds of every page before it clears: an open one would ask
+again at once, also for a page that is gone.
 
 ### Life
 
@@ -500,10 +689,22 @@ edited in place has no base, and its value is taken whole.
   for `expiry.memory`. A page that only slept is told so, and asks again.
 - The browser can stop a worker and tells nobody. A heartbeat with no answer
   since the last one starts another.
-- A worker takes a Web Lock on the name of its store from the one that has it,
-  and only then reads the outbox. The old worker disposes its store and passes
-  the writes of its pages to the new one over a `BroadcastChannel`. A write in
-  flight at that moment can be sent by both.
+- A worker reads the outbox only once it has the Web Lock on the name of its store.
+  It asks the one that has the lock to leave. That one takes no more writes, ends a
+  `clear` and the changes of its scopes, waits until all is stored, and gives the
+  lock back. One that does not answer in 5 seconds is frozen, and its lock is stolen:
+  a `clear` of 10,000 rows, the longest of these jobs, took up to 2.4 s in three browsers.
+- The 5 seconds decide only how long a tab waits. A worker that has the lock writes a
+  new number in storage before it reads anything (`own` of the `Kv`), and each
+  transaction that writes checks that number first. A frozen worker that wakes writes
+  nothing, hears `lost`, and passes the writes and the acts that it took to the new one.
+- The old worker passes the writes and the acts of its pages to the new one over a
+  `BroadcastChannel`. A write in flight at that moment can be sent by both. The new
+  one tells the old one each era, so a `clear` empties the old tabs too. When an old tab hears its first
+  word, it sends again all that has no answer. What the new one heard before is
+  ignored, or a write could go over a later one.
+- A new worker follows its scopes from its first heartbeat, when the old one has
+  stopped writing.
 
 ### The Vite plugin
 
@@ -530,12 +731,14 @@ Purge is mark-and-sweep over the one keyspace:
 6. Mark ids of pending outbox operations, because boot replay still needs
    them.
 7. Mark ids of rejections, because they wait on a decision.
-8. Ask `Kv.keys(Store.rowTag)` for every persisted row id.
-9. Delete each unmarked row.
+8. Mark ids of the rows of kept scopes.
+9. Ask `Kv.keys(Store.rowTag)` for every persisted row id.
+10. Delete each unmarked row.
 
 Remote write-through never infers row deletion merely because a fresh query
 omits an id. It rewrites the query record immediately; purge later deletes
-the row only after no retained record or pending operation reaches it.
+the row only after no retained record, pending operation, rejection or kept scope
+reaches it.
 
 ## Complexity
 
@@ -550,6 +753,65 @@ This is deliberate for a client cache with dozens of active queries and a
 normally short outbox. Hundreds of active queries or a large outbox overlaid
 onto frequent live snapshots would need id-to-query and id-to-operation
 indexes.
+
+## Known limits
+
+Of `clear`:
+
+- A page that leaves before `clear` resolves can keep everything on the device.
+  With 10,000 rows it took 0.4 to 1.7 s in three browsers.
+- After the person deletes the data of the site, `clear` rejects until the worker
+  starts again.
+- In a tab that a new version replaced, `clear` waits for a worker of that version.
+  With no new tab open, it never ends.
+- With the store in the page, the app clears each tab. A tab that loads during the
+  sign-out can miss the message, and keeps its rows. A tab that clears late can
+  delete the rows of the next person: one database name for each person avoids it.
+
+Of kept scopes, when all follows share one ordered connection:
+
+- `release`, then `drop` while a write waits: if the write is refused, the row stays
+  in storage until `discard`.
+- After a `release`, an old record can hide rows offline, until the next connection.
+- The report of a false `scope` can be wrong one time.
+- A program that stops between two runs of a `release` or a `drop` can leave an
+  edited row wrong, until the row changes or is downloaded again.
+- A program that stops in the middle of a batch, then a `release`, then a `clear`:
+  the id of a row can stay in storage, without the row.
+- After a `drop`, a row that no query record listed, such as one whose edit had moved
+  it out of its list, can stay in storage until the next purge.
+- A follow that sends a row which the queries of the remote hide makes a live list
+  keep it as `fresh`.
+
+When follows use separate connections, a row that moves between two kept scopes can
+stay old. A fetch asked before a `whole` can also show an old row until the next
+refresh.
+
+When an app that was not a PWA becomes one, a tab of the old version still has its
+own store on the same database, and can write an old row under a stamp until it
+closes. A new database name for the PWA avoids it.
+
+Of several tabs:
+
+- Writes made by two pages while the worker is stopped have no order between the
+  pages.
+- A tab that slept longer than `expiry.memory` and wakes with no network keeps its old
+  lists until the network is back. The worker answers `local`, which is weaker than
+  the `fresh` that the list had, so the rows of that answer are not shown.
+- A worker that was frozen for more than 5 seconds and wakes writes nothing in storage.
+  But it can send a write that the new one sent too. A write made after a `clear` can be lost
+  if the old worker was frozen in the middle of that `clear`. If a third version
+  opened meanwhile, a frozen worker that waited for the lock can take it from the
+  newest one: every tab is told to reload.
+- A tab connects again to a worker that is frozen. If the browser then delivers the
+  messages of the old connection last, an older edit of a row goes over a newer one.
+- A write of an old tab that crosses the first word of the new worker is sent two
+  times. Its `base` can then be a row that the remote never had.
+- A tab whose worker speaks another version of the messages keeps its new writes in
+  memory. A reload loses them.
+- One tab removes a row while another edits it, and neither has heard of the other:
+  the edit is sent, and the row shows again at the next answer of the remote. If the
+  remote never had the row, the `base` of that edit is a row it does not know.
 
 ## Runtime output
 

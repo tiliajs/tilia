@@ -59,7 +59,7 @@
       "clean-package"
     ],
     "replace": {
-      "dependencies.tilia": "^6.0.0"
+      "dependencies.tilia": "^6.0.7"
     }
   }
 }

@@ -22,7 +22,7 @@ label: Status
 
 `Status` is the reactive write state at [store.status](api.html#status).
 
-`pending` counts operations waiting in the outbox. `rejected` is ordered by the outbox, even when replies arrived in another order, so a cascade can be retried cause-first. It contains at most one record per id, and any new write to that id clears the record.
+`pending` counts the rows with a write in the outbox. `rejected` is ordered by the outbox, even when replies arrived in another order, so a cascade can be retried cause-first. It contains at most one record per id, and any new write to that id clears the record.
 
 Read failures are returned through [Loadable](api.html#loadable-type).
 

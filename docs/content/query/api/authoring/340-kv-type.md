@@ -11,22 +11,27 @@ signature.ts: |-
   type Kv = {
     get: (tag: string, keys: string[] | undefined, set: (values: string[]) => void) => void,
     keys: (tag: string, set: (keys: string[]) => void) => void,
-    set: (tag: string, key: string, value: string | undefined) => void
+    set: (tag: string, key: string, value: string | undefined) => void,
+    own?: (lost: () => void) => void
   }
 signature.res: |-
   type Store.Kv.t = {
     get: (~tag: string, ~keys: array<string>=?, ~set: array<string> => unit) => unit,
     keys: (~tag: string, ~set: array<string> => unit) => unit,
     set: (~tag: string, ~key: string, option<string>) => unit,
+    own?: (unit => unit) => unit,
   }
 label: Kv
 ---
 
-`Kv` is the complete persistence interface required by the shipped store. Rows, query records, and the outbox are tagged string entries.
+`Kv` is the complete persistence interface required by the shipped store. Rows, query records, kept scopes, and the outbox are tagged string entries.
 
 - `get(tag, keys, set)` reads named entries, or every entry under the tag when `keys` is `undefined`.
 - `keys(tag, set)` lists entry keys without reading their values.
 - `set(tag, key, value)` writes one entry; `undefined` / `None` deletes it.
+- `own(lost)` is optional, and for the store of a worker only. It takes the storage from the keyspace that had it. From then on, a `set` writes only while the storage is still its own: the check and the writes must be one transaction. `lost` says that another keyspace took it. Without `own`, a worker that the browser froze can write when it wakes, over what the worker after it wrote.
+
+All `set` made in one run of code, with no `get` and no `keys` between them, are kept whole or not at all. A read answers what was written before it. Each kept scope has a tag of its own, so the tags are not a fixed list.
 
 Reads reply through callbacks synchronously or later. Persistence is command-only: an implementation that cannot read answers with no values, and write errors are reported by the implementation rather than through the store. Use [Store.memory](api.html#store-memory) or the TypeScript [IndexedDB adapter](api.html#indexeddb-make).
 

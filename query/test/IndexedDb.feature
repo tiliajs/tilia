@@ -139,3 +139,125 @@ Feature: The IndexedDB keyspace
     And transactions succeed again
     Then reading "row" should answer nothing
     And an error should have been reported
+
+  # The browser closes the connection when the person deletes the data of the
+  # site, and each later request throws. A read that never answers would stop
+  # the store, so the keyspace answers as one that never opened.
+
+  Scenario: a database that the browser closed answers with nothing
+    Given a keyspace
+    When I write under "row"
+      | key | value |
+      | a   | A     |
+    And time passes
+    And the browser closes the database
+    Then reading "row" should answer nothing
+    And reading "row" for "a" should answer nothing
+    And listing "row" should answer nothing
+    And an error should have been reported
+
+  Scenario: a write to a database that the browser closed is reported
+    Given a keyspace
+    When the database has opened
+    And the browser closes the database
+    And I write under "row"
+      | key | value |
+      | a   | A     |
+    And time passes
+    Then an error should have been reported
+
+  # `clear` of a store deletes in one run of writes. So a browser that stops in
+  # the middle leaves all of it or nothing, never half.
+
+  Scenario: a store clears the keyspace in one transaction
+    Given a keyspace
+    When I write 10 rows under "row"
+    And I write under "outbox"
+      | key | value |
+      | 1   | op    |
+    And time passes
+    And transactions are counted from now
+    And a store over this keyspace is cleared
+    Then the clear should be over
+    And 1 transaction should have written
+    And listing "row" should answer nothing
+    And listing "outbox" should answer nothing
+
+  # The old entries are still on the device, and nothing can delete them.
+
+  Scenario: a clear fails when the browser closed the database
+    Given a keyspace
+    When I write under "row"
+      | key | value |
+      | a   | A     |
+    And time passes
+    And the browser closes the database
+    And a store over this keyspace is cleared
+    Then the clear should have failed
+
+  # A stamp says that the device has every row up to it. So the rows and the stamp
+  # are kept together, or not at all.
+
+  Scenario: the rows of a kept scope and their stamp go in one transaction
+    Given a keyspace
+    When a store over this keyspace keeps "spanish"
+    And transactions are counted from now
+    And the follow sends the whole scope with stamp "7"
+      | key | value |
+      | a   | A     |
+      | b   | B     |
+    Then 1 transaction should have written
+    And listing "row" should answer
+      | key |
+      | a   |
+      | b   |
+    And listing "in:spanish" should answer
+      | key |
+      | a   |
+      | b   |
+    And the store should keep "spanish" as "local"
+
+  Scenario: a scope whose transaction aborts is not complete
+    Given a keyspace
+    When a store over this keyspace keeps "spanish"
+    And every transaction aborts
+    And the follow sends the whole scope with stamp "7"
+      | key | value |
+      | a   | A     |
+    Then the store should keep "spanish" as "partial"
+    And an error should have been reported
+
+  # The browser can freeze a worker, and wake it when another one has its place.
+
+  Scenario: a keyspace that lost the storage writes nothing
+    Given a keyspace
+    When the keyspace takes the storage
+    And I write under "row"
+      | key | value |
+      | a   | A     |
+    And another keyspace takes the storage
+    And the other keyspace writes "b" under "row"
+    And I write under "row"
+      | key | value |
+      | a   | old   |
+      | b   | old   |
+    Then reading "row" should answer
+      | value |
+      | A     |
+      | b     |
+    And the keyspace should have been told that it lost the storage
+
+  # The check and the writes are one transaction. The write was asked for before
+  # the other keyspace took the storage, so it counts.
+
+  Scenario: a write asked for before another keyspace takes the storage is kept
+    Given a keyspace
+    When the keyspace takes the storage
+    And the database has opened
+    And I write under "row"
+      | key | value |
+      | a   | A     |
+    And another keyspace takes the storage
+    Then reading "row" should answer
+      | value |
+      | A     |

@@ -12,7 +12,10 @@ signature.ts: |-
     item: (id: string) => T | undefined,
     changed: (values: T[]) => void,
     removed: (ids: string[]) => void,
-    place: (value: T) => void
+    place: (value: T) => void,
+    clear: () => void,
+    remember: () => (rows: Map<string, T | undefined>) => void,
+    alone?: boolean
   }
 signature.res: |-
   type binding<'a> = {
@@ -20,6 +23,9 @@ signature.res: |-
     changed: array<'a> => unit,
     removed: array<string> => unit,
     place: 'a => unit,
+    clear: unit => unit,
+    remember: unit => Map.t<string, option<'a>> => unit,
+    alone?: bool,
   }
 label: Binding
 ---
@@ -30,6 +36,9 @@ label: Binding
 - `changed(values)` applies remote truth and retains rows only while an in-memory query matches.
 - `removed(ids)` applies remote deletions.
 - `place(value)` applies an optimistic value and keeps its row even when no current query lists it.
+- `clear()` forgets every query and every row. A view that still reads a query asks it again.
+- `remember()` keeps the lists as they are. Its answer puts them back, with the rows given as they were: none for a row that is new.
+- `alone` says that the store is alone with its storage, as in the worker of an app.
 
 Insertions and deletions remain controlled by these methods rather than direct access to the row table.
 
