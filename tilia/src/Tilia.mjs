@@ -589,6 +589,9 @@ function proxify(root, _target) {
         if (extra$1 === dynamicKey) {
           return undefined;
         }
+        if (filled(root.stale)) {
+          refresh(root);
+        }
         let value = Reflect.get(extra, extra$1);
         let own = Object.hasOwn(extra, extra$1);
         if (!(value === undefined || own)) {

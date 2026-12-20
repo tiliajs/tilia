@@ -258,7 +258,6 @@ class World {
     }
   }
   compare(live, plain, name) {
-    if (this.locked) return; // a batch shows the old values of computed
     const get = (f) => { try { return f(); } catch (e) { if (e instanceof Boom) return "boom"; throw e; } };
     const got = get(live), want = get(plain); if (got !== want && want !== "boom") fail(`${name} gives another value: ${got} / ${want}`);
   }

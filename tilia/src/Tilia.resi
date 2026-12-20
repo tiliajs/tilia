@@ -54,7 +54,8 @@ type tilia = {
   watch: 'a. (unit => 'a, 'a => unit) => unit => unit,
   /** 
    * Run a series of operations in a batch, blocking notifications until the
-   * batch is complete.
+   * batch is complete. A computed read in the batch is up to date with the
+   * writes before it.
    * 
    * Useful for updating multiple reactive values efficiently.
    */
@@ -165,7 +166,8 @@ let watch: (unit => 'a, 'a => unit) => unit => unit
 
 /** 
  * Run a series of operations in a batch, blocking notifications until the batch
- * is complete.
+ * is complete. A computed read in the batch is up to date with the writes
+ * before it.
  * 
  * Useful for updating multiple reactive values efficiently (not needed within a
  * tilia callback such as in `computed` or `observe`)

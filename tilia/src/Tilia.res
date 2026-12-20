@@ -819,6 +819,10 @@ let rec get = (node: node<'c>, meta: meta<'a>, isArray: bool, target: 'a, key: s
   } else if key === dynamicKey {
     %raw(`undefined`)
   } else {
+    // A read in a batch sees the writes before it.
+    if Queue.filled(node.root.stale) {
+      refresh(node.root)
+    }
     let value = Reflect.get(target, key)
     let own = Object.hasOwn(target, key)
     if value === undefined || own {

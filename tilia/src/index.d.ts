@@ -59,7 +59,8 @@ export type Tilia = {
   watch: <T>(fn: () => T, effect: (v: T) => void) => Cancel;
   /**
    * Run several mutations as one batch: notifications are deferred until the
-   * batch completes, so observers see a single consistent update. Not needed
+   * batch completes, so observers see a single consistent update. A computed
+   * read in the batch is up to date with the writes before it. Not needed
    * inside tilia callbacks (`observe`, `computed`, ...) where batching is
    * already active.
    */
@@ -142,7 +143,8 @@ export function observe(fn: () => void): Cancel;
 export function watch<T>(fn: () => T, effect: (v: T) => void): Cancel;
 /**
  * Run several mutations as one batch: notifications are deferred until the
- * batch completes, so observers see a single consistent update. Not needed
+ * batch completes, so observers see a single consistent update. A computed
+ * read in the batch is up to date with the writes before it. Not needed
  * inside tilia callbacks (`observe`, `computed`, ...) where batching is
  * already active.
  */

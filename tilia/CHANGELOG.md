@@ -2,6 +2,8 @@
 
 tilia and @tilia/react.
 
+- 2026-12-20 **6.0.7**
+  - Change the read of a computed in a `batch`: it is up to date with the writes before it.
 - 2026-12-20 **6.0.6**
   - Change the order of observers: those that read a computed run after those that read the changed value directly.
   - Fix a `watch` that ran again after its own write through a computed. An effect that relied on this loop now runs once.

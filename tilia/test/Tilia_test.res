@@ -1407,22 +1407,47 @@ describe("Tilia", () => {
     batch(
       () => {
         setS1(1)
-        expect(total.value).toBe(0)
+        expect(total.value).toBe(1)
         batch(
           () => {
             setS2(2)
-            expect(total.value).toBe(0)
+            expect(total.value).toBe(3)
           },
         )
-        expect(total.value).toBe(0)
+        m.called = false
+        expect(total.value).toBe(3)
+        expect(m.called).toBe(false)
         setS3(5)
-        expect(total.value).toBe(0)
+        // Nobody read it since.
         expect(m.called).toBe(false)
       },
     )
 
     expect(total.value).toBe(8)
     expect(m.called).toBe(true)
+  })
+
+  it("should read an up to date computed in a batch and notify once", () => {
+    let {batch, observe, signal, tilia} = make()
+    let (a, setA) = signal(1)
+    let (b, setB) = signal(1)
+    let app = tilia({value: computed(() => a.value + b.value)})
+    let seen = []
+    observe(() => seen->Array.push(app.value))->ignore
+    let inside = []
+
+    batch(
+      () => {
+        setA(10)
+        inside->Array.push(app.value)
+        setB(20)
+        inside->Array.push(app.value)
+        expect(seen).toEqual([2])
+      },
+    )
+
+    expect(inside).toEqual([11, 30])
+    expect(seen).toEqual([2, 30])
   })
 
   it("Should load async source", async () => {

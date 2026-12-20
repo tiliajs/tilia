@@ -14,7 +14,7 @@ label: batch(fn)
 
 `batch` runs `fn` while notification flushing is locked, then flushes notifications once the outermost batch ends.
 
-Nested batches are supported. Within a batch, writes update state immediately, but observers are notified only after the outermost batch ends. This prevents transient intermediate notifications.
+Nested batches are supported. Within a batch, writes update state immediately, but observers are notified only after the outermost batch ends. This prevents transient intermediate notifications. A read in the batch sees the writes before it: a computed that depends on them is rebuilt when it is read.
 
 `observe`, `watch` effects, and computed rebuilds already use deferred flushing. Use `batch` for grouped writes from non-reactive callbacks. See [watch](api.html#watch) and the guide chapter [While Alice sleeps](guide.html#while-alice-sleeps).
 

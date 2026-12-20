@@ -32,7 +32,7 @@ This summarizes the observer state used by `tilia/src/Tilia.res` and relied on b
 |---|---|---|
 | `observer` | `nullable<observer>` | Current tracking context. |
 | `expired` | `array<observer>` | Observers waiting to notify. |
-| `stale` | `array<observer>` | Computed values waiting to rebuild. They rebuild before the next observer runs. |
+| `stale` | `array<observer>` | Computed values waiting to rebuild. They rebuild before the next observer runs, or at the next read: a read in a `batch` is up to date. |
 | `lock` | `bool` | Defers flush while batching. |
 
 `meta`

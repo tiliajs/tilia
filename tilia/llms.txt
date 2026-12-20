@@ -56,7 +56,8 @@ Published documentation:
 - Use `store(setup)` when setup both constructs the initial value and owns later
   updates.
 - Use `readonly(data)` to keep immutable or foreign data unproxied.
-- Use `batch(fn)` to group writes made outside a tilia callback.
+- Use `batch(fn)` to group writes made outside a tilia callback. A read in it
+  sees the writes before it, computed values too.
 
 ## Critical rules
 
